@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -40,9 +41,10 @@ class ScoreDecision:
 class LeaderboardStorage:
     """JSON-backed leaderboard storage, isolated for future DB adapters."""
 
-    def __init__(self, store: JsonStore | None = None, event_store: JsonStore | None = None):
+    def __init__(self, store: JsonStore | None = None, event_store: JsonStore | None = None, history_store: JsonStore | None = None):
         self.store = store
         self.event_store = event_store
+        self.history_store = history_store
 
     def _store(self):
         if self.store is None:
@@ -54,13 +56,22 @@ class LeaderboardStorage:
             self.event_store = JsonStore('leaderboard_events.json', self._empty_events())
         return self.event_store
 
+    def _history_store(self):
+        if self.history_store is None:
+            self.history_store = JsonStore('leaderboard_history.json', self._empty_history())
+        return self.history_store
+
     @staticmethod
     def _empty() -> dict:
-        return {'users': {}, 'paused': False, 'last_posted_week': None, 'schema_version': 2}
+        return {'users': {}, 'paused': False, 'last_posted_week': None, 'last_reset_week': None, 'schema_version': 3}
 
     @staticmethod
     def _empty_events() -> dict:
         return {'events': [], 'schema_version': 1}
+
+    @staticmethod
+    def _empty_history() -> dict:
+        return {'archives': [], 'schema_version': 1}
 
     def read(self) -> dict:
         data = self._store().read()
@@ -73,7 +84,8 @@ class LeaderboardStorage:
         data.setdefault('users', {})
         data.setdefault('paused', False)
         data.setdefault('last_posted_week', None)
-        data['schema_version'] = 2
+        data.setdefault('last_reset_week', None)
+        data['schema_version'] = 3
         for user in data.get('users', {}).values():
             user['weekly_points'] = max(0, int(user.get('weekly_points', 0) or 0))
             user.pop('daily_points', None)
@@ -96,6 +108,19 @@ class LeaderboardStorage:
         data = self.read_events()
         data['events'].append(event)
         self._event_store().write(data)
+
+    def read_history(self) -> dict:
+        data = self._history_store().read()
+        if not isinstance(data, dict):
+            data = self._empty_history()
+        data.setdefault('archives', [])
+        data.setdefault('schema_version', 1)
+        return data
+
+    def append_history(self, archive: dict) -> None:
+        data = self.read_history()
+        data['archives'].append(archive)
+        self._history_store().write(data)
 
 
 class LeaderboardService:
@@ -252,29 +277,84 @@ class LeaderboardService:
     def reset_current_week(self) -> None:
         data = self.storage.read(); self.reset_week(data); self.storage.write(data)
 
-    async def maybe_post_weekly_report(self, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not settings.leaderboard_enabled or not settings.telegram_group_chat_id:
-            return
+    def top_users(self, data: dict | None = None, limit: int = 10) -> list[dict]:
+        source = data or self.storage.read()
+        users = [dict(u) for u in source.get('users', {}).values() if int(u.get('weekly_points', 0) or 0) > 0]
+        users.sort(key=lambda u: int(u.get('weekly_points', 0) or 0), reverse=True)
+        return users[:limit]
+
+    def archive_leaderboard(self, data: dict, reset_week: str, reset_at: datetime, initiated_by: str) -> dict:
+        archive = {
+            'week_key': reset_week,
+            'reset_at': reset_at.isoformat(),
+            'timezone': str(self.timezone()),
+            'initiated_by': initiated_by,
+            'top_10': self.top_users(data, 10),
+        }
+        logger.info('Archiving weekly leaderboard for %s with %d ranked users', reset_week, len(archive['top_10']))
+        self.storage.append_history(archive)
+        logger.info('Archived weekly leaderboard for %s to leaderboard_history.json', reset_week)
+        return archive
+
+    async def perform_weekly_reset(self, context: ContextTypes.DEFAULT_TYPE, *, chat_id=None, initiated_by: str = 'automatic', force: bool = False, reset_week: str | None = None) -> bool:
+        if not settings.leaderboard_enabled:
+            return False
+        target_chat_id = chat_id or settings.telegram_group_chat_id
+        if not target_chat_id:
+            logger.warning('Leaderboard reset skipped: no Telegram group chat configured')
+            return False
+        reset_at = self.now()
+        reset_week = reset_week or self.week_key(reset_at)
         data = self.storage.read()
         if data.get('paused'):
-            return
-        week = self.week_key()
-        if data.get('last_posted_week') == week:
-            return
-        await context.bot.send_message(settings.telegram_group_chat_id, self.format_leaderboard(), parse_mode='HTML')
+            logger.info('Leaderboard reset skipped for %s: leaderboard is paused', reset_week)
+            return False
+        if not force and data.get('last_reset_week') == reset_week:
+            logger.info('Leaderboard reset skipped for %s: already reset', reset_week)
+            return False
+        logger.info('Starting %s weekly leaderboard reset for %s', initiated_by, reset_week)
+        await context.bot.send_message(target_chat_id, self.format_leaderboard(), parse_mode='HTML')
         data = self.storage.read()
-        data['last_posted_week'] = week
+        self.archive_leaderboard(data, reset_week, reset_at, initiated_by)
+        await asyncio.sleep(settings.leaderboard_reset_visibility_seconds)
+        data = self.storage.read()
+        data['last_posted_week'] = reset_week
+        data['last_reset_week'] = reset_week
         self.reset_week(data, self.week_key())
         self.storage.write(data)
+        logger.info('Completed %s weekly leaderboard reset for %s; scores reset to 0', initiated_by, reset_week)
+        return True
+
+    async def maybe_post_weekly_report(self, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self.perform_weekly_reset(context, initiated_by='automatic')
+
+    async def maybe_run_missed_reset(self, context: ContextTypes.DEFAULT_TYPE) -> None:
+        due_week = self.due_reset_week()
+        if due_week is None:
+            return
+        data = self.storage.read()
+        if data.get('last_reset_week') == due_week:
+            return
+        logger.info('Detected missed weekly leaderboard reset for %s; running on startup', due_week)
+        await self.perform_weekly_reset(context, initiated_by='startup_missed', reset_week=due_week)
 
     def next_report_time(self) -> datetime:
         now = self.now()
         target_day = DAY_NAMES.get(settings.leaderboard_post_day.strip().lower(), 5)
         days = (target_day - now.weekday()) % 7
-        target = now.replace(hour=settings.leaderboard_post_hour, minute=0, second=0, microsecond=0) + timedelta(days=days)
+        target = now.replace(hour=settings.leaderboard_post_hour, minute=settings.leaderboard_post_minute, second=0, microsecond=0) + timedelta(days=days)
         if target <= now:
             target += timedelta(days=7)
         return target
+
+    def due_reset_week(self) -> str | None:
+        now = self.now()
+        target_day = DAY_NAMES.get(settings.leaderboard_post_day.strip().lower(), 5)
+        scheduled = now.replace(hour=settings.leaderboard_post_hour, minute=settings.leaderboard_post_minute, second=0, microsecond=0)
+        scheduled += timedelta(days=(target_day - now.weekday()) % 7)
+        if scheduled > now:
+            scheduled -= timedelta(days=7)
+        return self.week_key(scheduled) if scheduled <= now else None
 
     @staticmethod
     def _normalize(text: str) -> str:
@@ -382,8 +462,12 @@ async def require_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> b
 async def leaderboard_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_admin(update, context):
         return
-    leaderboard_service.reset_current_week()
-    await update.effective_message.reply_text('Weekly leaderboard has been reset.')
+    chat_id = update.effective_chat.id if update.effective_chat else None
+    reset = await leaderboard_service.perform_weekly_reset(context, chat_id=chat_id, initiated_by='manual', force=True)
+    if reset:
+        await update.effective_message.reply_text('Weekly leaderboard has been archived and reset.')
+    else:
+        await update.effective_message.reply_text('Weekly leaderboard reset could not be completed. Check bot logs and configuration.')
 
 
 async def leaderboard_pause(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -431,4 +515,5 @@ def schedule_weekly_report(application) -> None:
         logger.warning('Leaderboard weekly reports require python-telegram-bot[job-queue]; automatic posting disabled')
         return
     first = leaderboard_service.next_report_time()
+    application.job_queue.run_once(leaderboard_service.maybe_run_missed_reset, when=timedelta(seconds=1), name='missed_weekly_leaderboard_reset')
     application.job_queue.run_repeating(leaderboard_service.maybe_post_weekly_report, interval=timedelta(days=7), first=first, name='weekly_leaderboard_report')

@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from services.leaderboard import LeaderboardService, LeaderboardStorage
 
 
@@ -32,8 +34,12 @@ def update(text='Great BeerGuy raid update', *, user_id=1, username='user1', rep
     return SimpleNamespace(effective_user=user, effective_message=message)
 
 
-def service(store=None, event_store=None):
-    return LeaderboardService(LeaderboardStorage(store or MemoryStore(), event_store or MemoryStore(LeaderboardStorage._empty_events())))
+def service(store=None, event_store=None, history_store=None):
+    return LeaderboardService(LeaderboardStorage(
+        store or MemoryStore(),
+        event_store or MemoryStore(LeaderboardStorage._empty_events()),
+        history_store or MemoryStore(LeaderboardStorage._empty_history()),
+    ))
 
 
 def test_scores_useful_reply_message():
@@ -161,3 +167,75 @@ def test_format_preserves_existing_scores_until_explicit_weekly_reset():
 
     assert '@preserved' in text
     assert '123 points' in text
+
+
+class FakeBot:
+    def __init__(self):
+        self.messages = []
+
+    async def send_message(self, chat_id, text, parse_mode=None):
+        self.messages.append({'chat_id': chat_id, 'text': text, 'parse_mode': parse_mode})
+
+
+@pytest.mark.asyncio
+async def test_weekly_reset_posts_archives_and_clears_scores():
+    from services.leaderboard import settings
+
+    store = MemoryStore({
+        'users': {
+            '1': {
+                'id': 1,
+                'username': 'winner',
+                'first_name': 'Win',
+                'weekly_points': 42,
+                'week_key': '2026-W01',
+                'last_scored_at': '1970-01-01T00:00:00+00:00',
+                'scored_messages': ['msg'],
+            }
+        },
+        'paused': False,
+        'last_posted_week': None,
+        'last_reset_week': None,
+        'schema_version': 3,
+    })
+    history = MemoryStore(LeaderboardStorage._empty_history())
+    lb = service(store=store, history_store=history)
+    original_sleep = settings.leaderboard_reset_visibility_seconds
+    object.__setattr__(settings, 'leaderboard_reset_visibility_seconds', 0)
+    context = SimpleNamespace(bot=FakeBot())
+    try:
+        assert await lb.perform_weekly_reset(context, chat_id=-100, initiated_by='manual', force=True, reset_week='2026-W01') is True
+    finally:
+        object.__setattr__(settings, 'leaderboard_reset_visibility_seconds', original_sleep)
+
+    data = lb.storage.read()
+    assert context.bot.messages[0]['chat_id'] == -100
+    assert '@winner' in context.bot.messages[0]['text']
+    assert history.read()['archives'][0]['week_key'] == '2026-W01'
+    assert history.read()['archives'][0]['top_10'][0]['weekly_points'] == 42
+    assert data['users']['1']['weekly_points'] == 0
+    assert data['users']['1']['scored_messages'] == []
+    assert data['last_reset_week'] == '2026-W01'
+
+
+@pytest.mark.asyncio
+async def test_weekly_reset_runs_only_once_per_week_unless_forced():
+    from services.leaderboard import settings
+
+    store = MemoryStore({
+        'users': {},
+        'paused': False,
+        'last_posted_week': '2026-W01',
+        'last_reset_week': '2026-W01',
+        'schema_version': 3,
+    })
+    lb = service(store=store, history_store=MemoryStore(LeaderboardStorage._empty_history()))
+    original_sleep = settings.leaderboard_reset_visibility_seconds
+    object.__setattr__(settings, 'leaderboard_reset_visibility_seconds', 0)
+    context = SimpleNamespace(bot=FakeBot())
+    try:
+        assert await lb.perform_weekly_reset(context, chat_id=-100, reset_week='2026-W01') is False
+        assert await lb.perform_weekly_reset(context, chat_id=-100, reset_week='2026-W01', force=True) is True
+    finally:
+        object.__setattr__(settings, 'leaderboard_reset_visibility_seconds', original_sleep)
+    assert len(context.bot.messages) == 1
