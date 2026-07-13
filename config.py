@@ -48,8 +48,10 @@ class Settings:
     auto_reply_cooldown: int = _int('AUTO_REPLY_COOLDOWN', 60)
     leaderboard_enabled: bool = _bool('LEADERBOARD_ENABLED', True)
     leaderboard_post_day: str = os.getenv('LEADERBOARD_POST_DAY', 'saturday')
-    leaderboard_post_hour: int = _int('LEADERBOARD_POST_HOUR', 18)
+    leaderboard_post_hour: int = _int('LEADERBOARD_POST_HOUR', 23)
+    leaderboard_post_minute: int = _int('LEADERBOARD_POST_MINUTE', 59)
     leaderboard_timezone: str = os.getenv('LEADERBOARD_TIMEZONE', 'Europe/Berlin')
+    leaderboard_reset_visibility_seconds: int = _int('LEADERBOARD_RESET_VISIBILITY_SECONDS', 60)
     leaderboard_message_cooldown_seconds: int = _int('LEADERBOARD_MESSAGE_COOLDOWN_SECONDS', 60)
     def validate(self):
         if not self.telegram_bot_token:
