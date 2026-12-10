@@ -10,6 +10,7 @@ from pathlib import Path
 import aiohttp
 from telegram.ext import CommandHandler
 from config import DATA_DIR, settings
+from services import pump_feed
 from services.paper_risk import screen
 
 LOG = logging.getLogger(__name__)
@@ -120,10 +121,11 @@ async def discover(session, state):
             return discovery_mints((await response.json()).get("data"),True)
     results=await asyncio.gather(*(dex(p) for p in DISCOVERY_PATHS),gecko(),return_exceptions=True)
     names=("profiles","boosts_latest","boosts_top","new_pools")
-    counts={}
+    live=pump_feed.candidates()
+    counts={"pump_stream":len(live)}
     mints=list(state["positions"])
     # Round-robin source results so promoted profiles cannot monopolize discovery.
-    lists=[]
+    lists=[live] if live else []
     for name,result in zip(names,results):
         if isinstance(result,BaseException):
             counts[name]=-1
