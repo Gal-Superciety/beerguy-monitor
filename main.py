@@ -1,21 +1,14 @@
 import logging
 from telegram.ext import Application
 from config import settings
-from services.paper_trading import register_paper
-
+from services.strategy_lab import register_lab,start_http,stop_http
 logging.basicConfig(level=logging.INFO)
-# Avoid logging Telegram API URLs containing the bot token.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
-
 def build_application():
     settings.validate()
-    app = Application.builder().token(settings.telegram_bot_token).build()
-    register_paper(app)
+    app=Application.builder().token(settings.telegram_bot_token).post_init(start_http).post_shutdown(stop_http).build()
+    register_lab(app)
     return app
-
-def main():
-    build_application().run_polling(allowed_updates=["message"], drop_pending_updates=True)
-
-if __name__ == "__main__":
-    main()
+if __name__=="__main__":
+    build_application().run_polling(allowed_updates=["message"],drop_pending_updates=True)
