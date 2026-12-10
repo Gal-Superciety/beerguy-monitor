@@ -42,13 +42,16 @@ STRATEGIES = {
     "Prudent": Strategy(2_000_000,.15,-.08,20_000,900,.05,12,5,750,65),
     "Balanced": Strategy(5_000_000,.30,-.12,10_000,300,.10,8,3,400,55),
     "Aggressive": Strategy(10_000_000,.60,-.20,5_000,60,.15,5,2,200,45),
+    "Anti-Dump": Strategy(5_000_000,.20,-.08,20_000,600,.05,12,5,750,65),
 }
 
+def new_book():
+    return dict(cash=START,enabled=False,halted=False,positions={},
+                trades=[],seen=[],peak=START,dd=0.0,curve=[],started=0)
+
 def fresh():
-    return dict(schema=2,started=0,last_scan=0,scans=0,errors=0,
-                books={name:dict(cash=START,enabled=False,halted=False,positions={},
-                                 trades=[],seen=[],peak=START,dd=0.0,curve=[])
-                       for name in STRATEGIES})
+    return dict(schema=3,started=0,last_scan=0,scans=0,errors=0,
+                observations={},books={name:new_book() for name in STRATEGIES})
 
 def load():
     if not PATH.exists():
@@ -58,11 +61,23 @@ def load():
             if any(b["positions"] for b in previous["books"].values()):
                 raise RuntimeError("Legacy open positions require resolution before experiment change")
             for name,b in state["books"].items():
-                b["enabled"]=bool(previous["books"][name]["enabled"] and not previous["books"][name]["halted"])
-            if any(b["enabled"] for b in state["books"].values()): state["started"]=time.time()
+                prior=previous["books"].get(name,previous["books"].get("Balanced",{}))
+                b["enabled"]=bool(prior.get("enabled") and not prior.get("halted"))
+            if any(b["enabled"] for b in state["books"].values()):
+                state["started"]=time.time()
+                for b in state["books"].values():
+                    if b["enabled"]: b["started"]=state["started"]
         return state
     state=json.loads(PATH.read_text())
-    if state.get("schema")!=2 or set(state.get("books",{}))!=set(STRATEGIES):
+    if state.get("schema")==2 and set(state.get("books",{}))==set(STRATEGIES)-{"Anti-Dump"}:
+        state["schema"]=3
+        state["observations"]={}
+        for b in state["books"].values(): b.setdefault("started",state["started"])
+        b=new_book()
+        b["enabled"]=any(x["enabled"] for x in state["books"].values())
+        b["started"]=time.time() if b["enabled"] else 0
+        state["books"]["Anti-Dump"]=b
+    if state.get("schema")!=3 or set(state.get("books",{}))!=set(STRATEGIES):
         raise ValueError("Invalid experiment state")
     return state
 
@@ -123,6 +138,38 @@ def rejection(p,cfg,now):
     if not 1<=num((p.get("priceChange") or {}).get("m5"))<=50: return "momentum"
     if token_score(p,cfg)<cfg.min_score: return "score"
     return None
+
+def observation(p,now):
+    tx=(p.get("txns") or {}).get("m5") or {}
+    buys,sells=num(tx.get("buys")),num(tx.get("sells"))
+    return dict(at=now,price=price(p),liquidity=liq(p),share=buys/max(1,buys+sells))
+
+def observation_key(p):
+    return p.get("pairAddress") or ""
+
+def anti_dump_rejection(p,previous,now):
+    if not observation_key(p): return "missing_pair"
+    current=observation(p,now)
+    if current["share"]<.60: return "sell_pressure"
+    if not 1<=num((p.get("priceChange") or {}).get("m5"))<=15: return "overheated_or_weak"
+    old=previous.get(observation_key(p))
+    if not old or not 45<=now-old["at"]<=180 or old["price"]<=0 or old["liquidity"]<=0:
+        return "await_confirmation"
+    move=current["price"]/old["price"]-1
+    if not 0<=move<=.05: return "price_confirmation"
+    if current["liquidity"]<old["liquidity"]*.95: return "liquidity_drop"
+    if current["share"]<old["share"]-.05: return "buy_pressure_fading"
+    return None
+
+def strategy_rejection(name,p,cfg,now,previous):
+    reason=rejection(p,cfg,now)
+    if not reason and name=="Anti-Dump":
+        return anti_dump_rejection(p,previous,now)
+    return reason
+
+def roundtrip_ok(name,cfg,exit_value):
+    limit=.04 if name=="Anti-Dump" else -cfg.stop
+    return exit_value/cfg.order-1>-limit
 
 def eligible(p,cfg,now):
     return rejection(p,cfg,now) is None
@@ -228,11 +275,12 @@ def snapshot(state,now=None):
         pf=gains/losses if losses else None
         unknown=sum(p["value"] is None or now-p["quoted"]>180 for p in b["positions"].values())
         value=b["cash"]+sum(p["value"] or 0 for p in b["positions"].values() if now-p["quoted"]<=180)
-        valid=bool(state["started"] and now-state["started"]>=30*86400
+        began=b.get("started",state["started"])
+        valid=bool(began and now-began>=30*86400
                    and len(pnls)>=300 and gains-losses>0 and value>START
                    and pf is not None and pf>=1.5 and b["dd"]<.15 and not unknown
                    and not b["halted"] and state["last_scan"] and now-state["last_scan"]<180)
-        rows.append(dict(name=name,cash=b["cash"]/1e6,equity=value/1e6,
+        rows.append(dict(name=name,started=began,cash=b["cash"]/1e6,equity=value/1e6,
                          realized=sum(pnls)/1e6,returnPct=(value/START-1)*100,
                          closed=len(pnls),wins=sum(x>0 for x in pnls),
                          winRate=100*sum(x>0 for x in pnls)/len(pnls) if pnls else None,
@@ -267,7 +315,7 @@ async def scan(state,session):
             else:
                 out=await quote(session,mint,USDC,p["qty"])
             t=mark(b,cfg,mint,out,time.time())
-            if t: events.append(f"{name} SELL {t['symbol']} {t['pnl']/1e6:+.2f} USDC")
+            if t: events.append(f"{name} SELL {t['symbol']} {t['pnl']/1e6:+.2f} USDC ({t['pnl']/t['cost']:+.2%}) | {t['reason']} | PAPER\nhttps://dexscreener.com/solana/{mint}")
         sample(b,time.time())
     if time.time()-state["last_scan"]<60 or not any(b["enabled"] for b in state["books"].values()):
         return events
@@ -275,15 +323,19 @@ async def scan(state,session):
     pump_pairs=sum(pump_venue(p.get("dexId")) is not None for p in pairs)
     risk_pass=entry_quotes=exit_quotes=0
     rejected={name:{} for name in STRATEGIES}
+    previous=state.get("observations",{})
+    observed_at=time.time()
+    state["observations"]={observation_key(p):observation(p,observed_at) for p in pairs
+                           if pump_venue(p.get("dexId")) and observation_key(p) and price(p)>0}
     for p in pairs:
         if not pump_venue(p.get("dexId")): continue
         for name,cfg in STRATEGIES.items():
-            reason=rejection(p,cfg,time.time()) or "preliminary_pass"
+            reason=strategy_rejection(name,p,cfg,observed_at,previous) or "preliminary_pass"
             rejected[name][reason]=rejected[name].get(reason,0)+1
     # Bound entry work, prefer candidates with stronger activity scores.
     deadline=time.monotonic()+15
     checked=set()
-    for p in sorted(pairs,key=lambda p:max((token_score(p,cfg) for cfg in STRATEGIES.values() if eligible(p,cfg,time.time())),default=-1),reverse=True):
+    for p in sorted(pairs,key=lambda p:max((token_score(p,cfg) for cfg in STRATEGIES.values() if not strategy_rejection(next(n for n,v in STRATEGIES.items() if v is cfg),p,cfg,observed_at,previous)),default=-1),reverse=True):
         if time.monotonic()>deadline: break
         mint=(p.get("baseToken") or {}).get("address","")
         if mint in checked: continue
@@ -291,7 +343,7 @@ async def scan(state,session):
                     if b["enabled"] and not b["halted"] and mint not in b["seen"]
                     and len(b["positions"])<MAX_POS and b["cash"]>=STRATEGIES[n].order
                     and all(x["value"] is not None and time.time()-x["quoted"]<=180 for x in b["positions"].values())
-                    and eligible(p,STRATEGIES[n],time.time())]
+                    and not strategy_rejection(n,p,STRATEGIES[n],observed_at,previous)]
         if not candidates: continue
         if len(checked)>=5: break
         checked.add(mint)
@@ -313,13 +365,13 @@ async def scan(state,session):
                 continue
             exit_quotes+=1
             exit_value=max(0,exit_quote-RESERVE)
-            if exit_value/cfg.order-1<=cfg.stop:
+            if not roundtrip_ok(n,cfg,exit_value):
                 rejected[n]["roundtrip_cost"]=rejected[n].get("roundtrip_cost",0)+1
                 continue
             if enter(b,cfg,mint,p["baseToken"].get("symbol","?"),qty,exit_value,time.time()):
                 b["positions"][mint]["venue"]=venue
                 b["positions"][mint]["score"]=token_score(p,cfg)
-                events.append(f"{n} {venue} BUY {p['baseToken'].get('symbol','?')} {cfg.order/1e6:.2f} USDC")
+                events.append(f"{n} {venue} BUY {p['baseToken'].get('symbol','?')} {cfg.order/1e6:.2f} USDC | score {token_score(p,cfg)} | roundtrip {(exit_value/cfg.order-1):+.2%} | PAPER\nhttps://dexscreener.com/solana/{mint}")
             sample(b,time.time())
     state["last_scan"]=time.time()
     state["scans"]+=1
@@ -379,7 +431,9 @@ def register_lab(app):
             else:
                 if name=="/trade_start":
                     state["started"]=state["started"] or time.time()
-                    for b in state["books"].values(): b["enabled"]=not b["halted"]
+                    for b in state["books"].values():
+                        b["enabled"]=not b["halted"]
+                        if b["enabled"] and not b.get("started"): b["started"]=time.time()
                     save(state)
                 elif name=="/trade_pause":
                     for b in state["books"].values(): b["enabled"]=False
@@ -395,7 +449,7 @@ def register_lab(app):
     app.job_queue.run_repeating(tick,interval=10,first=5,name="strategy_lab",job_kwargs={"max_instances":1,"coalesce":True})
 
 async def start_http(app):
-    if not PATH.exists(): save(load())
+    save(load())
     async def health(_): return web.json_response({"status":"ok","mode":"paper"})
     async def data(request):
         token=os.getenv("TRADING_DASHBOARD_TOKEN","")
