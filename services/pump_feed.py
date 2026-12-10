@@ -13,6 +13,7 @@ MINT=re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 TTL=86400
 CAP=5000
 events=OrderedDict()
+creators={}
 status={"connected":False,"received":0,"last_event":0}
 
 def ingest(payload,now=None):
@@ -24,9 +25,13 @@ def ingest(payload,now=None):
     now=time.time() if now is None else now
     old=events.get(mint)
     if old and old[1]==kind: return False
+    creator=payload.get("traderPublicKey")
+    if kind=="create" and isinstance(creator,str) and MINT.fullmatch(creator): creators[mint]=creator
     events[mint]=(now,kind)
     events.move_to_end(mint)
-    while len(events)>CAP: events.popitem(last=False)
+    while len(events)>CAP:
+        expired,_=events.popitem(last=False)
+        creators.pop(expired,None)
     status["received"]+=1
     status["last_event"]=now
     return True
@@ -35,7 +40,9 @@ def candidates(now=None,limit=60):
     now=time.time() if now is None else now
     # Prefer mature launches; entries still require indexed market data and risk checks.
     for mint,(seen,_) in list(events.items()):
-        if now-seen>TTL: del events[mint]
+        if now-seen>TTL:
+            del events[mint]
+            creators.pop(mint,None)
     return [mint for mint,(seen,kind) in reversed(events.items())
             if kind=="migration" or now-seen>=60][:limit]
 
