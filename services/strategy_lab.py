@@ -19,6 +19,8 @@ LEGACY_PATH = DATA_DIR / "strategy_lab_v1.json"
 PATH = DATA_DIR / "strategy_lab_memecoin_v2.json"
 QUOTE_LOCK = asyncio.Lock()
 LAST_QUOTE = 0.0
+QUOTE_STATS = {}
+
 USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 URL = "https://api.jup.ag/swap/v2/order"
 START = 50_000_000
@@ -214,33 +216,56 @@ def validated_quote(d,source,dest,amount):
     if out<=0 or not 0<minimum<=out: raise ValueError("Invalid output")
     return minimum
 
-async def quote(session,source,dest,amount,required_venue=None,with_venue=False):
+def quote_stat(side,reason):
+    key=side+":"+reason
+    QUOTE_STATS[key]=QUOTE_STATS.get(key,0)+1
+
+def quote_reason(data):
+    if not isinstance(data,dict): return "invalid_response"
+    if data.get("error") or data.get("errorCode"): return "provider_error"
+    if not data.get("routePlan"): return "no_route"
+    return "invalid_response"
+
+async def quote(session,source,dest,amount,required_venue=None,with_venue=False,metis_only=False):
+    side="sell" if dest==USDC else "buy"
     key=os.getenv("JUPITER_API_KEY","")
     if not key:
+        quote_stat(side,"missing_key")
         LOG.warning("Jupiter quote unavailable: missing API key")
         return None
     try:
         await quote_slot()
+        params={"inputMint":source,"outputMint":dest,"amount":str(amount),"slippageBps":"100"}
+        if metis_only: params["excludeRouters"]="jupiterz,dflow,okx"
         async with session.get(URL,headers={"x-api-key":key},
-                               params={"inputMint":source,"outputMint":dest,
-                                       "amount":str(amount),"slippageBps":"100"},
+                               params=params,
                                timeout=aiohttp.ClientTimeout(total=4 if dest==USDC else 6)) as r:
             r.raise_for_status()
             data=await r.json()
-            minimum=validated_quote(data,source,dest,amount)
+            try: minimum=validated_quote(data,source,dest,amount)
+            except (ValueError,KeyError,TypeError,AttributeError):
+                quote_stat(side,quote_reason(data))
+                return None
             if required_venue or with_venue:
                 mint=dest if source==USDC else source
                 venue=route_venue(data,mint)
                 if not venue or (required_venue and venue!=required_venue):
+                    quote_stat(side,"venue_mismatch")
                     LOG.info("Paper quote rejected: not requested Pump venue")
                     return None
-                if with_venue: return minimum,venue
+                if with_venue:
+                    quote_stat(side,"metis_ok" if metis_only else "ok")
+                    return minimum,venue
+            quote_stat(side,"metis_ok" if metis_only else "ok")
             return minimum
     except aiohttp.ClientResponseError as exc:
+        quote_stat(side,"http_"+str(exc.status))
         LOG.warning("Jupiter quote HTTP %s", exc.status)
     except (ValueError, KeyError, TypeError):
+        quote_stat(side,"invalid_response")
         LOG.warning("Jupiter quote response validation failed")
     except Exception as exc:
+        quote_stat(side,"transport_"+type(exc).__name__)
         LOG.warning("Jupiter quote transport failed: %s", type(exc).__name__)
     return None
 
@@ -260,7 +285,7 @@ def enter(b,cfg,mint,symbol,qty,exit_value,now):
             len(b["positions"])>=MAX_POS or b["cash"]<cfg.order or
             not qty or exit_value is None): return False
     b["cash"]-=cfg.order
-    b["positions"][mint]=dict(symbol=str(symbol)[:20],qty=qty,cost=cfg.order,
+    b["positions"][mint]=dict(symbol=str(symbol)[:20],qty=qty,cost=cfg.order,entry_exit_value=exit_value,
                               value=exit_value,entered=now,quoted=now,peak_value=max(cfg.order,exit_value))
     b["seen"].append(mint)
     return True
@@ -283,6 +308,8 @@ def mark(b,cfg,mint,out,now):
     if not reason: return None
     trade=dict(mint=mint,symbol=p["symbol"],pnl=value-p["cost"],
                cost=p["cost"],proceeds=value,closed=now,reason=reason,
+               entered=p.get("entered"),entry_exit_value=p.get("entry_exit_value"),
+               max_quote_gap=p.get("max_quote_gap",0),missing_quotes=p.get("missing_quotes",0),
                venue=p.get("venue","legacy"),exit_venue=p.get("exit_venue","legacy"))
     b["cash"]+=value
     del b["positions"][mint]
@@ -338,43 +365,50 @@ def snapshot(state,now=None):
     return dict(mode="paper",experiment="memecoin-v2",started=state["started"],lastScan=state["last_scan"],
                 scans=state["scans"],errors=state["errors"],strategies=rows,
                 diagnostics=state.get("diagnostics",{}),
-                pumpStream=dict(pump_feed.status),exitTelemetry=state.get("exit_telemetry",{}),fastTelemetry=state.get("fast_telemetry",{}),
+                pumpStream=dict(pump_feed.status),exitTelemetry=state.get("exit_telemetry",{}),fastTelemetry=state.get("fast_telemetry",{}),quoteDiagnostics=dict(QUOTE_STATS),
                 candidate=next((r["name"] for r in rows if r["qualified"]),None),
                 marketScope="Pump.fun and PumpSwap; SOL/USDC bridge allowed",
                 criteria=dict(days=30,closed=300,profitFactor=1.5,maxDrawdown=15),
                 quoteSource="Jupiter V2 quote-only; 1% slippage threshold + 0.05 USDC reserve per side")
 
 async def scan(state,session):
-    union={m:p for b in state["books"].values() for m,p in b["positions"].items()}
     events=[]
     telemetry=state.setdefault("exit_telemetry",{"attempts":0,"missing":0,"max_gap_s":0,"max_latency_s":0})
-    for name,b in state["books"].items():
+    # Global oldest-attempt priority; avoid one strategy monopolizing exit quotes.
+    pending=sorted([(name,b,mint,p) for name,b in state["books"].items()
+                    for mint,p in b["positions"].items()],key=lambda row:row[3].get("last_attempt",0))
+    for name,b,mint,p in pending:
         cfg=STRATEGIES[name]
-        for mint,p in sorted(list(b["positions"].items()),key=lambda item:item[1].get("last_attempt",0)):
-            gap=max(0,time.time()-p.get("quoted",0))
-            previous_failures=p.get("quote_failures",0)
-            request_at=time.monotonic()
-            # Existing legacy positions can still close; Pump positions must
-            # exit via Pump.fun or PumpSwap (migration may change the venue).
-            if p.get("venue"):
-                quoted=await quote(session,mint,USDC,p["qty"],with_venue=True)
-                out=quoted[0] if quoted else None
-                if quoted: p["exit_venue"]=quoted[1]
-            else:
-                out=await quote(session,mint,USDC,p["qty"])
-            latency=time.monotonic()-request_at
-            telemetry["attempts"]+=1
-            telemetry["missing"]+=int(out is None)
-            telemetry["max_gap_s"]=max(telemetry["max_gap_s"],round(gap,2))
-            telemetry["max_latency_s"]=max(telemetry["max_latency_s"],round(latency,2))
-            t=mark(b,cfg,mint,out,time.time())
-            LOG.info("Paper exit quote: %s %s gap=%.1fs available=%s",name,mint,gap,out is not None)
-            if out is None and previous_failures==0:
-                events.append(f"{name} QUOTE UNAVAILABLE {p['symbol']} | new entries blocked | PAPER")
-            if out is not None and previous_failures:
-                events.append(f"{name} QUOTE RESTORED {p['symbol']} | prior gap {gap:.0f}s | PAPER")
-            if t: events.append(f"{name} SELL {t['symbol']} {t['pnl']/1e6:+.2f} USDC ({t['pnl']/t['cost']:+.2%}) | {t['reason']} | PAPER\nhttps://dexscreener.com/solana/{mint}")
-        sample(b,time.time())
+        gap=max(0,time.time()-p.get("quoted",0))
+        previous_failures=p.get("quote_failures",0)
+        request_at=time.monotonic()
+        # Existing legacy positions can still close; Pump positions must
+        # exit via Pump.fun or PumpSwap (migration may change the venue).
+        if p.get("venue"):
+            # Alternate routing after a missing quote, still validate every Pump leg.
+            quoted=await quote(session,mint,USDC,p["qty"],with_venue=True,metis_only=bool(previous_failures%2))
+            out=quoted[0] if quoted else None
+            if quoted: p["exit_venue"]=quoted[1]
+        else:
+            out=await quote(session,mint,USDC,p["qty"])
+        latency=time.monotonic()-request_at
+        telemetry["attempts"]+=1
+        telemetry["missing"]+=int(out is None)
+        telemetry["max_gap_s"]=max(telemetry["max_gap_s"],round(gap,2))
+        telemetry["max_latency_s"]=max(telemetry["max_latency_s"],round(latency,2))
+        p["max_quote_gap"]=max(p.get("max_quote_gap",0),round(gap,2))
+        p["missing_quotes"]=p.get("missing_quotes",0)+int(out is None)
+        t=mark(b,cfg,mint,out,time.time())
+        LOG.info("Paper exit quote: %s %s gap=%.1fs available=%s",name,mint,gap,out is not None)
+        if out is None and previous_failures==0:
+            events.append(f"{name} QUOTE UNAVAILABLE {p['symbol']} | new entries blocked | PAPER")
+        if out is not None and previous_failures:
+            events.append(f"{name} QUOTE RESTORED {p['symbol']} | prior gap {gap:.0f}s | PAPER")
+        if t: events.append(f"{name} SELL {t['symbol']} {t['pnl']/1e6:+.2f} USDC ({t['pnl']/t['cost']:+.2%}) | {t['reason']} | PAPER\nhttps://dexscreener.com/solana/{mint}")
+    for b in state["books"].values(): sample(b,time.time())
+    union={m:p for b in state["books"].values() for m,p in b["positions"].items()}
+    # Exit-only cycles persist before discovery; no entry work when quotes are stale.
+    if pending: save(state)
     if time.time()-state["last_scan"]<60 or not any(b["enabled"] for b in state["books"].values()):
         return events
     # Give open positions first claim on the quote budget.
@@ -436,6 +470,9 @@ async def scan(state,session):
         checked.add(mint)
         ok,reason=await screen(session,mint)
         if not ok:
+            for n,_,_ in candidates:
+                key="risk:"+reason
+                rejected[n][key]=rejected[n].get(key,0)+1
             LOG.info("Paper risk reject: %s",reason)
             continue
         risk_pass+=1
@@ -512,10 +549,12 @@ def fast_candidate(state,now):
         return None
     if now-state.get("fast_last_attempt",0)<FAST_INTERVAL: return None
     recent=state.get("fast_seen",{})
-    for mint,(at,kind) in reversed(pump_feed.events.items()):
+    # Prioritize migrations: newly launched curve vaults often dominate supply.
+    ordered=sorted(pump_feed.events.items(),key=lambda item:(item[1][1]=="migration",item[1][0]),reverse=True)
+    for mint,(at,kind) in ordered:
         age=now-at
         if age<0 or age>FAST_MAX_EVENT_AGE or (kind=="create" and age<60): continue
-        if mint in b["seen"] or now-recent.get(mint,0)<30: continue
+        if mint in b["seen"] or now-recent.get(mint,0)<90: continue
         return mint,at,kind
     return None
 
@@ -550,11 +589,20 @@ async def fast_scan(state,session):
     async def evaluate():
         # Market data and required on-chain security screening independently.
         market,risk=await asyncio.gather(fast_market(session,mint),screen(session,mint),return_exceptions=True)
-        if isinstance(risk,BaseException) or not risk[0]: return finish("risk_rejected_or_unknown")
+        if isinstance(risk,BaseException): return finish("risk_exception")
+        if not risk[0]:
+            detail=telemetry.setdefault("riskReasons",{})
+            detail[risk[1]]=detail.get(risk[1],0)+1
+            LOG.info("Fast risk detail %s",risk[1])
+            return finish("risk_rejected_or_unknown")
         if isinstance(market,BaseException): return finish("market_unavailable")
         eligible_pairs=[]
         for p in market:
-            if rejection(p,cfg,time.time()): continue
+            why=rejection(p,cfg,time.time())
+            if why:
+                filters=telemetry.setdefault("marketReasons",{})
+                filters[why]=filters.get(why,0)+1
+                continue
             if num((p.get("priceChange") or {}).get("m5"))>20: continue
             if observation(p,time.time())["share"]<.60: continue
             history=state.get("market_history",{}).get(observation_key(p),[])
@@ -601,6 +649,7 @@ def text_report(s):
     d=s.get("diagnostics",{})
     if d: lines.append(f"Last scan: {d['mints']} mints | {d['pairs']} pairs | Pump pairs {d.get('pump_pairs','n/a')} | risk pass {d['risk_pass']}/{d['risk_checked']} | entry quotes {d['entry_quotes']} | exit quotes {d['exit_quotes']}")
     for name,reasons in d.get("rejected",{}).items():
+        if not reasons: continue
         lines.append(name+" filters: "+", ".join(f"{k}={v}" for k,v in sorted(reasons.items(),key=lambda x:-x[1])[:4]))
     if d: lines.append(f"Market warnings: {d.get('market_warnings',0)} | creator balances observed: {d.get('creator_observed',0)}")
     if d: lines.append(f"Indexed trades: checked {d.get('flow_checks',0)} | unknown {d.get('flow_unknown',0)} | blocked {d.get('flow_rejections',0)}")
@@ -608,9 +657,37 @@ def text_report(s):
     if et: lines.append(f"Exit quotes: {et['attempts']} attempts | {et['missing']} missing | max gap {et['max_gap_s']:.1f}s | max latency {et['max_latency_s']:.1f}s")
     ft=s.get("fastTelemetry",{})
     if ft: lines.append(f"Fast: attempts {ft['attempts']} | entries {ft['entries']} | last decision {ft.get('lastDecisionSec',0):.2f}s | event age {ft.get('lastEventAgeSec',0):.1f}s")
+    if ft:
+        for label,key in (("Fast outcomes","reasons"),("Fast risk","riskReasons"),("Fast market","marketReasons")):
+            counts=ft.get(key,{})
+            if counts: lines.append(label+": "+", ".join(f"{k}={v}" for k,v in sorted(counts.items(),key=lambda x:-x[1])[:3]))
+    qd=s.get("quoteDiagnostics",{})
+    if qd: lines.append("Quote diagnostics (since restart): "+", ".join(f"{k}={v}" for k,v in sorted(qd.items(),key=lambda x:-x[1])[:8]))
     stream=s.get("pumpStream",{})
     lines.append(f"Pump stream: {'CONNECTED' if stream.get('connected') else 'OFFLINE'} | events {stream.get('received',0)}")
     lines.append("Qualified candidate: "+(s["candidate"] or "none yet"))
+    return "\n".join(lines)
+
+def trade_analysis(state):
+    lines=["PAPER trade analysis | all recorded closed trades"]
+    for name,b in state["books"].items():
+        trades=b["trades"]
+        if not trades: continue
+        pnl=sum(t["pnl"] for t in trades)
+        wins=sum(t["pnl"]>0 for t in trades)
+        measured=[t for t in trades if t.get("entry_exit_value") is not None]
+        initial_drag=sum(t["cost"]-t["entry_exit_value"] for t in measured)
+        later_move=sum(t["proceeds"]-t["entry_exit_value"] for t in measured)
+        reasons={}
+        for t in trades:
+            reason=t.get("reason","unknown")
+            reasons[reason]=reasons.get(reason,0)+1
+        lines.append(f"{name}: {len(trades)} closed | {wins} wins | P/L {pnl/1e6:+.2f} USDC")
+        lines.append("Exits: "+", ".join(f"{k}={v}" for k,v in reasons.items()))
+        lines.append(f"Measured entry drag {initial_drag/1e6:.3f} | subsequent net quote move {later_move/1e6:+.3f} USDC ({len(measured)}/{len(trades)} trades)")
+        for t in trades[-3:]:
+            lines.append(f"  {t['symbol']} {t['pnl']/1e6:+.2f} | {t['reason']} | gap {t.get('max_quote_gap','n/a')}s")
+    lines.append("Entry drag includes modeled costs and quote movement; not exact on-chain fees. Legacy trades lack attribution.")
     return "\n".join(lines)
 
 def register_lab(app):
@@ -655,7 +732,7 @@ def register_lab(app):
                 LOG.info("Jupiter read-only probe: %s","PASS" if result else "FAIL")
                 msg="Jupiter 1 USDC to SOL quote: "+("PASS" if result else "FAIL — check Railway logs")+"\nRPC holder check: "+rpc_result+"\nNo transaction signed or executed.\n"+text_report(snapshot(state))
             elif name in ("/start","/help"):
-                msg="Private strategy lab (paper only)\n/trade_start /trade_pause /status /strategies /positions /history /diagnostics"
+                msg="Private strategy lab (paper only)\n/trade_start /trade_pause /status /strategies /positions /history /diagnostics /analysis"
             elif name=="/trade_start" and not os.getenv("JUPITER_API_KEY"):
                 msg="Missing JUPITER_API_KEY. No simulation started."
             else:
@@ -671,10 +748,11 @@ def register_lab(app):
                 msg=text_report(snapshot(state))
                 if name=="/positions":
                     msg="\n".join(f"{n} {p['symbol']} | "+("unavailable / stale" if p["value"] is None or time.time()-p.get("quoted",0)>MAX_QUOTE_AGE else f"{p['value']/1e6:.2f} USDC") for n,b in state["books"].items() for p in b["positions"].values()) or "No open positions."
+                if name=="/analysis": msg=trade_analysis(state)
                 if name=="/history":
                     msg="\n".join(f"{n} {t['symbol']} {t['pnl']/1e6:+.2f} USDC {t['reason']}" for n,b in state["books"].items() for t in b["trades"][-10:]) or "No closed trades."
         await update.effective_message.reply_text(msg[:3900])
-    for name in ("start","help","trade_start","trade_pause","status","strategies","positions","history","diagnostics"):
+    for name in ("start","help","trade_start","trade_pause","status","strategies","positions","history","diagnostics","analysis"):
         app.add_handler(CommandHandler(name,command))
     app.job_queue.run_repeating(tick,interval=10,first=5,name="strategy_lab",job_kwargs={"max_instances":1,"coalesce":True})
     app.job_queue.run_repeating(fast_tick,interval=3,first=7,name="fast_momentum",job_kwargs={"max_instances":1,"coalesce":True})
