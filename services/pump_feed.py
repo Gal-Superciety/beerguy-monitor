@@ -37,7 +37,7 @@ def candidates(now=None,limit=60):
     for mint,(seen,_) in list(events.items()):
         if now-seen>TTL: del events[mint]
     return [mint for mint,(seen,kind) in reversed(events.items())
-            if kind=="migration" or now-seen>=300][:limit]
+            if kind=="migration" or now-seen>=60][:limit]
 
 async def listen():
     delay=2

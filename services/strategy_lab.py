@@ -15,7 +15,10 @@ from services.paper_risk import screen, rpc_probe
 from services import pump_feed
 
 LOG = logging.getLogger(__name__)
-PATH = DATA_DIR / "strategy_lab_v1.json"
+LEGACY_PATH = DATA_DIR / "strategy_lab_v1.json"
+PATH = DATA_DIR / "strategy_lab_memecoin_v2.json"
+QUOTE_LOCK = asyncio.Lock()
+LAST_QUOTE = 0.0
 USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 URL = "https://api.jup.ag/swap/v2/order"
 START = 50_000_000
@@ -28,23 +31,38 @@ class Strategy:
     target: float
     stop: float
     liquidity: int
+    min_age: int
+    trailing: float
+    min_buys: int
+    min_sells: int
+    min_volume: int
+    min_score: int
 
 STRATEGIES = {
-    "Prudent": Strategy(2_000_000,.10,-.05,50_000),
-    "Balanced": Strategy(5_000_000,.20,-.10,20_000),
-    "Aggressive": Strategy(10_000_000,.40,-.15,10_000),
+    "Prudent": Strategy(2_000_000,.15,-.08,20_000,900,.05,12,5,750,65),
+    "Balanced": Strategy(5_000_000,.30,-.12,10_000,300,.10,8,3,400,55),
+    "Aggressive": Strategy(10_000_000,.60,-.20,5_000,60,.15,5,2,200,45),
 }
 
 def fresh():
-    return dict(schema=1,started=0,last_scan=0,scans=0,errors=0,
+    return dict(schema=2,started=0,last_scan=0,scans=0,errors=0,
                 books={name:dict(cash=START,enabled=False,halted=False,positions={},
                                  trades=[],seen=[],peak=START,dd=0.0,curve=[])
                        for name in STRATEGIES})
 
 def load():
-    if not PATH.exists(): return fresh()
+    if not PATH.exists():
+        state=fresh()
+        if LEGACY_PATH.exists():
+            previous=json.loads(LEGACY_PATH.read_text())
+            if any(b["positions"] for b in previous["books"].values()):
+                raise RuntimeError("Legacy open positions require resolution before experiment change")
+            for name,b in state["books"].items():
+                b["enabled"]=bool(previous["books"][name]["enabled"] and not previous["books"][name]["halted"])
+            if any(b["enabled"] for b in state["books"].values()): state["started"]=time.time()
+        return state
     state=json.loads(PATH.read_text())
-    if state.get("schema")!=1 or set(state.get("books",{}))!=set(STRATEGIES):
+    if state.get("schema")!=2 or set(state.get("books",{}))!=set(STRATEGIES):
         raise ValueError("Invalid experiment state")
     return state
 
@@ -75,16 +93,45 @@ def route_venue(data, mint):
         elif not {a,b} <= {SOL,USDC}: return None
     return next(iter(venues)) if len(venues)==1 else None
 
-def eligible(p,cfg,now):
+def token_score(p,cfg):
     tx=(p.get("txns") or {}).get("m5") or {}
     b,s=num(tx.get("buys")),num(tx.get("sells"))
+    volume=num((p.get("volume") or {}).get("m5"))
     change=num((p.get("priceChange") or {}).get("m5"))
-    age=now-num(p.get("pairCreatedAt"))/1000
+    # Explainable market-activity score, not a probability or safety rating.
+    return round(25*min(1,max(0,liq(p)/cfg.liquidity/2))
+        +25*min(1,max(0,volume/cfg.min_volume/3))
+        +20*min(1,max(0,b/cfg.min_buys/2))
+        +20*min(1,max(0,b/max(1,b+s)))
+        +10*min(1,max(0,change/15)))
+
+def rejection(p,cfg,now):
     mint=(p.get("baseToken") or {}).get("address","")
-    return (p.get("chainId")=="solana" and pump_venue(p.get("dexId")) is not None and mint not in (USDC,SOL) and bool(MINT.fullmatch(mint))
-            and price(p)>0 and liq(p)>=cfg.liquidity and 300<=age<=86400
-            and b>=15 and s>=5 and b>=1.3*s
-            and num((p.get("volume") or {}).get("m5"))>=1000 and 2<=change<=25)
+    venue=pump_venue(p.get("dexId"))
+    if p.get("chainId")!="solana" or not venue or mint in (USDC,SOL) or not isinstance(mint,str) or not MINT.fullmatch(mint):
+        return "not_pump_token"
+    age=now-num(p.get("pairCreatedAt"))/1000
+    if not cfg.min_age<=age<=86400: return "age"
+    if price(p)<=0: return "missing_price"
+    # Curve reserves are not interchangeable with AMM TVL. For now require
+    # positive indexed liquidity as a conservative proxy for BOTH venues.
+    if liq(p)<cfg.liquidity: return "curve_liquidity_proxy" if venue=="Pump.fun" else "pool_liquidity"
+    tx=(p.get("txns") or {}).get("m5") or {}
+    b,s=num(tx.get("buys")),num(tx.get("sells"))
+    if b<cfg.min_buys or s<cfg.min_sells or b<1.1*s: return "buy_sell_activity"
+    if num((p.get("volume") or {}).get("m5"))<cfg.min_volume: return "volume"
+    if not 1<=num((p.get("priceChange") or {}).get("m5"))<=50: return "momentum"
+    if token_score(p,cfg)<cfg.min_score: return "score"
+    return None
+
+def eligible(p,cfg,now):
+    return rejection(p,cfg,now) is None
+
+async def quote_slot():
+    global LAST_QUOTE
+    async with QUOTE_LOCK:
+        await asyncio.sleep(max(0,1.15-(time.monotonic()-LAST_QUOTE)))
+        LAST_QUOTE=time.monotonic()
 
 def validated_quote(d,source,dest,amount):
     if (d.get("error") or d.get("errorCode") or d.get("transaction")
@@ -101,6 +148,7 @@ async def quote(session,source,dest,amount,required_venue=None,with_venue=False)
         LOG.warning("Jupiter quote unavailable: missing API key")
         return None
     try:
+        await quote_slot()
         async with session.get(URL,headers={"x-api-key":key},
                                params={"inputMint":source,"outputMint":dest,
                                        "amount":str(amount),"slippageBps":"100"},
@@ -133,7 +181,7 @@ def enter(b,cfg,mint,symbol,qty,exit_value,now):
             not qty or exit_value is None): return False
     b["cash"]-=cfg.order
     b["positions"][mint]=dict(symbol=str(symbol)[:20],qty=qty,cost=cfg.order,
-                              value=exit_value,entered=now,quoted=now)
+                              value=exit_value,entered=now,quoted=now,peak_value=max(cfg.order,exit_value))
     b["seen"].append(mint)
     return True
 
@@ -143,10 +191,12 @@ def mark(b,cfg,mint,out,now):
         p["value"]=None
         return None
     value=max(0,out-RESERVE)
-    p.update(value=value,quoted=now)
+    peak=max(p.get("peak_value",p["cost"]),value)
+    p.update(value=value,quoted=now,peak_value=peak)
     ratio=value/p["cost"]-1
+    trailing=peak>=p["cost"]*(1+cfg.trailing) and value<=peak*(1-cfg.trailing)
     reason=("stop" if ratio<=cfg.stop else "target" if ratio>=cfg.target
-            else "timeout" if now-p["entered"]>=3600 else None)
+            else "trailing" if trailing else "timeout" if now-p["entered"]>=3600 else None)
     if not reason: return None
     trade=dict(mint=mint,symbol=p["symbol"],pnl=value-p["cost"],
                cost=p["cost"],proceeds=value,closed=now,reason=reason,
@@ -189,11 +239,11 @@ def snapshot(state,now=None):
                          profitFactor=pf,drawdown=b["dd"]*100,open=len(b["positions"]),
                          unknown=unknown,enabled=b["enabled"],halted=b["halted"],qualified=valid,
                          order=cfg.order/1e6,target=cfg.target*100,stop=cfg.stop*100,
-                         liquidity=cfg.liquidity,curve=b["curve"][-288:],
+                         liquidity=cfg.liquidity,minAge=cfg.min_age,trailing=cfg.trailing*100,minScore=cfg.min_score,curve=b["curve"][-288:],
                          recent=[dict(symbol=t["symbol"],pnl=t["pnl"]/1e6,reason=t["reason"],closed=t["closed"],venue=t.get("venue","legacy"),exitVenue=t.get("exit_venue","legacy"))
                                  for t in b["trades"][-10:]][::-1]))
     rows.sort(key=lambda r:r["returnPct"],reverse=True)
-    return dict(mode="paper",started=state["started"],lastScan=state["last_scan"],
+    return dict(mode="paper",experiment="memecoin-v2",started=state["started"],lastScan=state["last_scan"],
                 scans=state["scans"],errors=state["errors"],strategies=rows,
                 diagnostics=state.get("diagnostics",{}),
                 pumpStream=dict(pump_feed.status),
@@ -204,11 +254,6 @@ def snapshot(state,now=None):
 
 async def scan(state,session):
     union={m:p for b in state["books"].values() for m,p in b["positions"].items()}
-    mints,pairs=await collect(session,{"positions":union})
-    pump_pairs=sum(pump_venue(p.get("dexId")) is not None for p in pairs)
-    risk_pass=0
-    entry_quotes=0
-    exit_quotes=0
     events=[]
     for name,b in state["books"].items():
         cfg=STRATEGIES[name]
@@ -224,9 +269,22 @@ async def scan(state,session):
             t=mark(b,cfg,mint,out,time.time())
             if t: events.append(f"{name} SELL {t['symbol']} {t['pnl']/1e6:+.2f} USDC")
         sample(b,time.time())
-    # Shared candidate universe; inspect at most five mints per cycle.
+    if time.time()-state["last_scan"]<60 or not any(b["enabled"] for b in state["books"].values()):
+        return events
+    mints,pairs=await collect(session,{"positions":union})
+    pump_pairs=sum(pump_venue(p.get("dexId")) is not None for p in pairs)
+    risk_pass=entry_quotes=exit_quotes=0
+    rejected={name:{} for name in STRATEGIES}
+    for p in pairs:
+        if not pump_venue(p.get("dexId")): continue
+        for name,cfg in STRATEGIES.items():
+            reason=rejection(p,cfg,time.time()) or "preliminary_pass"
+            rejected[name][reason]=rejected[name].get(reason,0)+1
+    # Bound entry work, prefer candidates with stronger activity scores.
+    deadline=time.monotonic()+15
     checked=set()
-    for p in sorted(pairs,key=liq,reverse=True):
+    for p in sorted(pairs,key=lambda p:max((token_score(p,cfg) for cfg in STRATEGIES.values() if eligible(p,cfg,time.time())),default=-1),reverse=True):
+        if time.monotonic()>deadline: break
         mint=(p.get("baseToken") or {}).get("address","")
         if mint in checked: continue
         candidates=[(n,b,STRATEGIES[n]) for n,b in state["books"].items()
@@ -245,31 +303,40 @@ async def scan(state,session):
         for n,b,cfg in candidates:
             venue=pump_venue(p.get("dexId"))
             qty=await quote(session,USDC,mint,cfg.order-RESERVE,required_venue=venue)
-            if not qty: continue
+            if not qty:
+                rejected[n]["buy_quote"]=rejected[n].get("buy_quote",0)+1
+                continue
             entry_quotes+=1
             exit_quote=await quote(session,mint,USDC,qty,required_venue=venue)
-            if exit_quote is None: continue
+            if exit_quote is None:
+                rejected[n]["sell_quote"]=rejected[n].get("sell_quote",0)+1
+                continue
             exit_quotes+=1
             exit_value=max(0,exit_quote-RESERVE)
-            if exit_value/cfg.order-1<=cfg.stop: continue
+            if exit_value/cfg.order-1<=cfg.stop:
+                rejected[n]["roundtrip_cost"]=rejected[n].get("roundtrip_cost",0)+1
+                continue
             if enter(b,cfg,mint,p["baseToken"].get("symbol","?"),qty,exit_value,time.time()):
                 b["positions"][mint]["venue"]=venue
+                b["positions"][mint]["score"]=token_score(p,cfg)
                 events.append(f"{n} {venue} BUY {p['baseToken'].get('symbol','?')} {cfg.order/1e6:.2f} USDC")
             sample(b,time.time())
     state["last_scan"]=time.time()
     state["scans"]+=1
-    state["diagnostics"]=dict(mints=len(mints),pairs=len(pairs),pump_pairs=pump_pairs,risk_checked=len(checked),risk_pass=risk_pass,entry_quotes=entry_quotes,exit_quotes=exit_quotes,events=len(events))
+    state["diagnostics"]=dict(mints=len(mints),pairs=len(pairs),pump_pairs=pump_pairs,risk_checked=len(checked),risk_pass=risk_pass,entry_quotes=entry_quotes,exit_quotes=exit_quotes,events=len(events),rejected=rejected)
     LOG.info("Paper scan #%s: %s",state["scans"],state["diagnostics"])
     return events
 
 def text_report(s):
-    lines=["BeerGuy Strategy Lab | PAPER ONLY","Market: Pump.fun + PumpSwap"]
+    lines=["BeerGuy Strategy Lab | PAPER ONLY | memecoin-v2","Market: Pump.fun + PumpSwap"]
     for r in s["strategies"]:
         mode="HALTED" if r["halted"] else "ACTIVE" if r["enabled"] else "PAUSED"
         lines.append(f"{r['name']} [{mode}]: {r['equity']:.2f} USDC | {r['returnPct']:+.2f}% | closed {r['closed']} | DD {r['drawdown']:.2f}% | unknown {r['unknown']}")
     lines.append(f"Successful scans: {s['scans']} | Errors: {s['errors']}")
     d=s.get("diagnostics",{})
     if d: lines.append(f"Last scan: {d['mints']} mints | {d['pairs']} pairs | Pump pairs {d.get('pump_pairs','n/a')} | risk pass {d['risk_pass']}/{d['risk_checked']} | entry quotes {d['entry_quotes']} | exit quotes {d['exit_quotes']}")
+    for name,reasons in d.get("rejected",{}).items():
+        lines.append(name+" filters: "+", ".join(f"{k}={v}" for k,v in sorted(reasons.items(),key=lambda x:-x[1])[:4]))
     stream=s.get("pumpStream",{})
     lines.append(f"Pump stream: {'CONNECTED' if stream.get('connected') else 'OFFLINE'} | events {stream.get('received',0)}")
     lines.append("Qualified candidate: "+(s["candidate"] or "none yet"))
@@ -325,9 +392,10 @@ def register_lab(app):
         await update.effective_message.reply_text(msg[:3900])
     for name in ("start","help","trade_start","trade_pause","status","strategies","positions","history","diagnostics"):
         app.add_handler(CommandHandler(name,command))
-    app.job_queue.run_repeating(tick,interval=60,first=5,name="strategy_lab")
+    app.job_queue.run_repeating(tick,interval=10,first=5,name="strategy_lab",job_kwargs={"max_instances":1,"coalesce":True})
 
 async def start_http(app):
+    if not PATH.exists(): save(load())
     async def health(_): return web.json_response({"status":"ok","mode":"paper"})
     async def data(request):
         token=os.getenv("TRADING_DASHBOARD_TOKEN","")
