@@ -10,6 +10,7 @@ from pathlib import Path
 import aiohttp
 from telegram.ext import CommandHandler
 from config import DATA_DIR, settings
+from services.paper_risk import screen
 
 LOG = logging.getLogger(__name__)
 API = "https://api.dexscreener.com"
@@ -112,7 +113,7 @@ async def collect(session, state):
 def equity(state):
     return state["cash"]+sum(net_value(p,p["mark"]) for p in state["positions"].values())
 
-def apply_scan(state, mints, pairs, now):
+def apply_scan(state, mints, pairs, now, approved=None):
     events = []
     by_pair = {p.get("pairAddress"):p for p in pairs}
     for mint, pos in list(state["positions"].items()):
@@ -133,8 +134,10 @@ def apply_scan(state, mints, pairs, now):
     stale = any(now-p["marked_at"] > 120 for p in state["positions"].values())
     if equity(state) <= 40:
         state["enabled"] = False
-    if state["enabled"] and not stale:
+    if state["enabled"] and not stale and approved is not None:
         for p in sorted(pairs,key=liq,reverse=True):
+            if (p.get('baseToken') or {}).get('address') not in approved:
+                continue
             pos = open_position(state,p,now)
             if pos:
                 events.append(f"PAPER BUY {pos['symbol']} | {ORDER:.2f} USD")
@@ -169,7 +172,24 @@ def register_paper(app):
                     return
                 async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
                     mints,pairs = await collect(session,state)
-                events = apply_scan(state,mints,pairs,time.time())
+                    approved = set()
+                    checked = set()
+                    if state["enabled"]:
+                        for p in sorted(pairs, key=liq, reverse=True):
+                            if len(checked) >= 5:
+                                break
+                            if not eligible(p,time.time()):
+                                continue
+                            mint = p["baseToken"]["address"]
+                            if mint in checked or mint in state["seen"]:
+                                continue
+                            checked.add(mint)
+                            ok, reason = await screen(session,mint)
+                            if ok:
+                                approved.add(mint)
+                            else:
+                                LOG.info("Paper risk rejected %s: %s",mint,reason)
+                events = apply_scan(state,mints,pairs,time.time(),approved)
                 save(state)
             except Exception:
                 LOG.exception("Paper scan failed; no new paper trades committed")
