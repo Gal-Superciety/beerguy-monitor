@@ -75,7 +75,9 @@ def validated_quote(d,source,dest,amount):
 
 async def quote(session,source,dest,amount):
     key=os.getenv("JUPITER_API_KEY","")
-    if not key: return None
+    if not key:
+        LOG.warning("Jupiter quote unavailable: missing API key")
+        return None
     try:
         async with session.get(URL,headers={"x-api-key":key},
                                params={"inputMint":source,"outputMint":dest,
@@ -83,8 +85,13 @@ async def quote(session,source,dest,amount):
                                timeout=aiohttp.ClientTimeout(total=8)) as r:
             r.raise_for_status()
             return validated_quote(await r.json(),source,dest,amount)
-    except Exception:
-        return None
+    except aiohttp.ClientResponseError as exc:
+        LOG.warning("Jupiter quote HTTP %s", exc.status)
+    except (ValueError, KeyError, TypeError):
+        LOG.warning("Jupiter quote response validation failed")
+    except Exception as exc:
+        LOG.warning("Jupiter quote transport failed: %s", type(exc).__name__)
+    return None
 
 def equity(b):
     return b["cash"]+sum(p["value"] or 0 for p in b["positions"].values())
@@ -156,13 +163,17 @@ def snapshot(state,now=None):
     rows.sort(key=lambda r:r["returnPct"],reverse=True)
     return dict(mode="paper",started=state["started"],lastScan=state["last_scan"],
                 scans=state["scans"],errors=state["errors"],strategies=rows,
+                diagnostics=state.get("diagnostics",{}),
                 candidate=next((r["name"] for r in rows if r["qualified"]),None),
                 criteria=dict(days=30,closed=300,profitFactor=1.5,maxDrawdown=15),
                 quoteSource="Jupiter V2 quote-only; 1% slippage threshold + 0.05 USDC reserve per side")
 
 async def scan(state,session):
     union={m:p for b in state["books"].values() for m,p in b["positions"].items()}
-    _,pairs=await collect(session,{"positions":union})
+    mints,pairs=await collect(session,{"positions":union})
+    risk_pass=0
+    entry_quotes=0
+    exit_quotes=0
     events=[]
     for name,b in state["books"].items():
         cfg=STRATEGIES[name]
@@ -186,11 +197,14 @@ async def scan(state,session):
         checked.add(mint)
         ok,_=await screen(session,mint)
         if not ok: continue
+        risk_pass+=1
         for n,b,cfg in candidates:
             qty=await quote(session,USDC,mint,cfg.order-RESERVE)
             if not qty: continue
+            entry_quotes+=1
             exit_quote=await quote(session,mint,USDC,qty)
             if exit_quote is None: continue
+            exit_quotes+=1
             exit_value=max(0,exit_quote-RESERVE)
             if exit_value/cfg.order-1<=cfg.stop: continue
             if enter(b,cfg,mint,p["baseToken"].get("symbol","?"),qty,exit_value,time.time()):
@@ -198,12 +212,18 @@ async def scan(state,session):
             sample(b,time.time())
     state["last_scan"]=time.time()
     state["scans"]+=1
+    state["diagnostics"]=dict(mints=len(mints),pairs=len(pairs),risk_checked=len(checked),risk_pass=risk_pass,entry_quotes=entry_quotes,exit_quotes=exit_quotes,events=len(events))
+    LOG.info("Paper scan #%s: %s",state["scans"],state["diagnostics"])
     return events
 
 def text_report(s):
     lines=["BeerGuy Strategy Lab | PAPER ONLY"]
     for r in s["strategies"]:
-        lines.append(f"{r['name']}: {r['equity']:.2f} USDC | {r['returnPct']:+.2f}% | closed {r['closed']} | DD {r['drawdown']:.2f}% | unknown {r['unknown']}")
+        mode="HALTED" if r["halted"] else "ACTIVE" if r["enabled"] else "PAUSED"
+        lines.append(f"{r['name']} [{mode}]: {r['equity']:.2f} USDC | {r['returnPct']:+.2f}% | closed {r['closed']} | DD {r['drawdown']:.2f}% | unknown {r['unknown']}")
+    lines.append(f"Successful scans: {s['scans']} | Errors: {s['errors']}")
+    d=s.get("diagnostics",{})
+    if d: lines.append(f"Last scan: {d['mints']} mints | {d['pairs']} pairs | risk pass {d['risk_pass']}/{d['risk_checked']} | entry quotes {d['entry_quotes']} | exit quotes {d['exit_quotes']}")
     lines.append("Qualified candidate: "+(s["candidate"] or "none yet"))
     return "\n".join(lines)
 
@@ -231,8 +251,13 @@ def register_lab(app):
         name=update.effective_message.text.split()[0].split("@")[0]
         async with lock:
             state=load()
-            if name in ("/start","/help"):
-                msg="Private strategy lab (paper only)\n/trade_start /trade_pause /status /strategies /positions /history"
+            if name=="/diagnostics":
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                    result=await quote(session,USDC,"So11111111111111111111111111111111111111112",1_000_000)
+                LOG.info("Jupiter read-only probe: %s","PASS" if result else "FAIL")
+                msg="Jupiter 1 USDC to SOL quote: "+("PASS" if result else "FAIL — check Railway logs")+"\nNo transaction signed or executed.\n"+text_report(snapshot(state))
+            elif name in ("/start","/help"):
+                msg="Private strategy lab (paper only)\n/trade_start /trade_pause /status /strategies /positions /history /diagnostics"
             elif name=="/trade_start" and not os.getenv("JUPITER_API_KEY"):
                 msg="Missing JUPITER_API_KEY. No simulation started."
             else:
@@ -249,7 +274,7 @@ def register_lab(app):
                 if name=="/history":
                     msg="\n".join(f"{n} {t['symbol']} {t['pnl']/1e6:+.2f} USDC {t['reason']}" for n,b in state["books"].items() for t in b["trades"][-10:]) or "No closed trades."
         await update.effective_message.reply_text(msg[:3900])
-    for name in ("start","help","trade_start","trade_pause","status","strategies","positions","history"):
+    for name in ("start","help","trade_start","trade_pause","status","strategies","positions","history","diagnostics"):
         app.add_handler(CommandHandler(name,command))
     app.job_queue.run_repeating(tick,interval=60,first=5,name="strategy_lab")
 
