@@ -12,7 +12,7 @@ from telegram.ext import CommandHandler
 from config import DATA_DIR, settings
 from services.paper_trading import collect, authorized, num, liq, price, MINT
 from services.paper_risk import screen, rpc_probe, creator_balance
-from services import pump_feed
+from services import pump_feed, trade_flow
 
 LOG = logging.getLogger(__name__)
 LEGACY_PATH = DATA_DIR / "strategy_lab_v1.json"
@@ -217,7 +217,7 @@ async def quote(session,source,dest,amount,required_venue=None,with_venue=False)
         async with session.get(URL,headers={"x-api-key":key},
                                params={"inputMint":source,"outputMint":dest,
                                        "amount":str(amount),"slippageBps":"100"},
-                               timeout=aiohttp.ClientTimeout(total=8)) as r:
+                               timeout=aiohttp.ClientTimeout(total=4 if dest==USDC else 6)) as r:
             r.raise_for_status()
             data=await r.json()
             minimum=validated_quote(data,source,dest,amount)
@@ -331,7 +331,7 @@ def snapshot(state,now=None):
     return dict(mode="paper",experiment="memecoin-v2",started=state["started"],lastScan=state["last_scan"],
                 scans=state["scans"],errors=state["errors"],strategies=rows,
                 diagnostics=state.get("diagnostics",{}),
-                pumpStream=dict(pump_feed.status),
+                pumpStream=dict(pump_feed.status),exitTelemetry=state.get("exit_telemetry",{}),
                 candidate=next((r["name"] for r in rows if r["qualified"]),None),
                 marketScope="Pump.fun and PumpSwap; SOL/USDC bridge allowed",
                 criteria=dict(days=30,closed=300,profitFactor=1.5,maxDrawdown=15),
@@ -340,11 +340,13 @@ def snapshot(state,now=None):
 async def scan(state,session):
     union={m:p for b in state["books"].values() for m,p in b["positions"].items()}
     events=[]
+    telemetry=state.setdefault("exit_telemetry",{"attempts":0,"missing":0,"max_gap_s":0,"max_latency_s":0})
     for name,b in state["books"].items():
         cfg=STRATEGIES[name]
         for mint,p in sorted(list(b["positions"].items()),key=lambda item:item[1].get("last_attempt",0)):
             gap=max(0,time.time()-p.get("quoted",0))
             previous_failures=p.get("quote_failures",0)
+            request_at=time.monotonic()
             # Existing legacy positions can still close; Pump positions must
             # exit via Pump.fun or PumpSwap (migration may change the venue).
             if p.get("venue"):
@@ -353,6 +355,11 @@ async def scan(state,session):
                 if quoted: p["exit_venue"]=quoted[1]
             else:
                 out=await quote(session,mint,USDC,p["qty"])
+            latency=time.monotonic()-request_at
+            telemetry["attempts"]+=1
+            telemetry["missing"]+=int(out is None)
+            telemetry["max_gap_s"]=max(telemetry["max_gap_s"],round(gap,2))
+            telemetry["max_latency_s"]=max(telemetry["max_latency_s"],round(latency,2))
             t=mark(b,cfg,mint,out,time.time())
             LOG.info("Paper exit quote: %s %s gap=%.1fs available=%s",name,mint,gap,out is not None)
             if out is None and previous_failures==0:
@@ -363,10 +370,14 @@ async def scan(state,session):
         sample(b,time.time())
     if time.time()-state["last_scan"]<60 or not any(b["enabled"] for b in state["books"].values()):
         return events
+    # Give open positions first claim on the quote budget.
+    # Defer expensive discovery when the oldest quote is already over 10s.
+    if any(time.time()-p.get("quoted",0)>10 for b in state["books"].values() for p in b["positions"].values()):
+        return events
     # Save exits even if discovery fails, and never search when valuation is unknown.
     if not all_fresh(state,time.time()): return events
     try:
-        mints,pairs=await asyncio.wait_for(collect(session,{"positions":union}),timeout=10)
+        mints,pairs=await asyncio.wait_for(collect(session,{"positions":union}),timeout=4 if union else 10)
     except Exception as exc:
         state["errors"]+=1
         LOG.warning("Discovery deferred: %s",type(exc).__name__)
@@ -395,7 +406,8 @@ async def scan(state,session):
             reason=strategy_rejection(name,p,cfg,observed_at,previous) or "preliminary_pass"
             rejected[name][reason]=rejected[name].get(reason,0)+1
     # Bound entry work, prefer candidates with stronger activity scores.
-    deadline=time.monotonic()+15
+    deadline=time.monotonic()+(5 if union else 15)
+    flow_checks=flow_unknown=flow_rejections=0
     checked=set()
     for p in sorted(pairs,key=lambda p:max((token_score(p,cfg) for cfg in STRATEGIES.values() if not strategy_rejection(next(n for n,v in STRATEGIES.items() if v is cfg),p,cfg,observed_at,previous)),default=-1),reverse=True):
         if time.monotonic()>deadline or not all_fresh(state,time.time()): break
@@ -419,6 +431,19 @@ async def scan(state,session):
             LOG.info("Paper risk reject: %s",reason)
             continue
         risk_pass+=1
+        if time.monotonic()>=deadline or not all_fresh(state,time.time()): break
+        # Indexed trades are evidence of recent activity, not a complete feed.
+        flow=await trade_flow.inspect(session,p.get("pairAddress"),mint,liq(p))
+        if flow is None or not flow["count"]:
+            flow_unknown+=1
+        else:
+            flow_checks+=1
+            if flow["flags"]:
+                flow_rejections+=1
+                for n,_,_ in candidates:
+                    for flag in flow["flags"]: rejected[n][flag]=rejected[n].get(flag,0)+1
+                LOG.info("Indexed trade warning %s %s",mint,flow["flags"])
+                continue
         creator=pump_feed.creators.get(mint)
         if creator and time.monotonic()<deadline and all_fresh(state,time.time()):
             try:
@@ -457,7 +482,7 @@ async def scan(state,session):
     state["creator_observations"]={k:v for k,v in state.get("creator_observations",{}).items() if time.time()-v["at"]<=86400}
     state["last_scan"]=time.time()
     state["scans"]+=1
-    state["diagnostics"]=dict(mints=len(mints),pairs=len(pairs),pump_pairs=pump_pairs,risk_checked=len(checked),risk_pass=risk_pass,entry_quotes=entry_quotes,exit_quotes=exit_quotes,events=len(events),rejected=rejected,market_warnings=sum(len(v) for v in market_flags.values()),creator_observed=len(state.get("creator_observations",{})))
+    state["diagnostics"]=dict(mints=len(mints),pairs=len(pairs),pump_pairs=pump_pairs,risk_checked=len(checked),risk_pass=risk_pass,entry_quotes=entry_quotes,exit_quotes=exit_quotes,events=len(events),rejected=rejected,market_warnings=sum(len(v) for v in market_flags.values()),creator_observed=len(state.get("creator_observations",{})),flow_checks=flow_checks,flow_unknown=flow_unknown,flow_rejections=flow_rejections)
     LOG.info("Paper scan #%s: %s",state["scans"],state["diagnostics"])
     return events
 
@@ -473,6 +498,9 @@ def text_report(s):
     for name,reasons in d.get("rejected",{}).items():
         lines.append(name+" filters: "+", ".join(f"{k}={v}" for k,v in sorted(reasons.items(),key=lambda x:-x[1])[:4]))
     if d: lines.append(f"Market warnings: {d.get('market_warnings',0)} | creator balances observed: {d.get('creator_observed',0)}")
+    if d: lines.append(f"Indexed trades: checked {d.get('flow_checks',0)} | unknown {d.get('flow_unknown',0)} | blocked {d.get('flow_rejections',0)}")
+    et=s.get("exitTelemetry",{})
+    if et: lines.append(f"Exit quotes: {et['attempts']} attempts | {et['missing']} missing | max gap {et['max_gap_s']:.1f}s | max latency {et['max_latency_s']:.1f}s")
     stream=s.get("pumpStream",{})
     lines.append(f"Pump stream: {'CONNECTED' if stream.get('connected') else 'OFFLINE'} | events {stream.get('received',0)}")
     lines.append("Qualified candidate: "+(s["candidate"] or "none yet"))
