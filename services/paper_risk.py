@@ -30,34 +30,92 @@ def assess(account, largest):
     except (KeyError, TypeError, ValueError, ZeroDivisionError, OverflowError):
         return False, "missing or invalid RPC data"
 
-async def rpc(session, method, params):
+class RPCError(ValueError):
+    def __init__(self,code):
+        self.code=code if type(code) is int else 0
+        super().__init__(f"JSON-RPC {self.code}")
+
+async def rpc_result(session,method,params):
     async with session.post(settings.solana_rpc_url, json={
-        "jsonrpc": "2.0", "id": 1, "method": method, "params": params
-    }) as response:
+        "jsonrpc":"2.0","id":1,"method":method,"params":params
+    }, timeout=aiohttp.ClientTimeout(total=8)) as response:
         response.raise_for_status()
-        data = await response.json()
+        data=await response.json()
         if "error" in data:
-            raise ValueError("RPC rejected request")
-        return data["result"]["value"]
+            error=data["error"]
+            raise RPCError(error.get("code") if isinstance(error,dict) else 0)
+        return data["result"]
 
-async def screen(session, mint):
+async def rpc(session,method,params):
+    return (await rpc_result(session,method,params))["value"]
+
+async def das_largest(session,mint,supply):
+    # Bound usage and reject any partial or inconsistent enumeration.
+    rows={}
+    for page in range(1,4):
+        result=await rpc_result(session,"getTokenAccounts",
+            {"mint":mint,"page":page,"limit":1000,"options":{"showZeroBalance":False}})
+        accounts=result["token_accounts"]
+        if not isinstance(accounts,list) or len(accounts)>1000:
+            raise ValueError("Invalid DAS accounts")
+        for a in accounts:
+            address=a["address"]
+            amount=a["amount"]
+            if a["mint"]!=mint or not isinstance(address,str) or not address or address in rows or type(amount) is not int or amount<0:
+                raise ValueError("Inconsistent DAS accounts")
+            rows[address]=amount
+        if sum(rows.values())==supply and rows:
+            return [{"amount":str(v)} for v in sorted(rows.values(),reverse=True)[:20]]
+        if sum(rows.values())>supply or len(accounts)<1000:
+            break
+    raise ValueError("DAS distribution incomplete or supply mismatch")
+
+async def largest_for(session,mint,account):
     try:
-        account = await rpc(session, "getAccountInfo", [mint, {"encoding":"jsonParsed","commitment":"confirmed"}])
-        largest = await rpc(session, "getTokenLargestAccounts", [mint, {"commitment":"confirmed"}])
-        return assess(account, largest)
-    except aiohttp.ClientResponseError as exc:
-        return False, f"RPC HTTP {exc.status}"
-    except Exception as exc:
-        return False, f"RPC unavailable ({type(exc).__name__})"
+        rows=await rpc(session,"getTokenLargestAccounts",[mint,{"commitment":"confirmed"}])
+        if not isinstance(rows,list) or not rows:
+            raise ValueError("Missing largest accounts")
+        return rows,"standard"
+    except RPCError as exc:
+        # Never try another method to circumvent authorization or throttling.
+        if exc.code not in (-32601,-32602,-32000,-32004,-32010):
+            raise
+        LOG.info("Largest accounts RPC code %s; trying bounded DAS",exc.code)
+        supply=int(account["data"]["parsed"]["info"]["supply"])
+        if supply<=0: raise ValueError("Invalid supply")
+        return await das_largest(session,mint,supply),"DAS"
 
+def safe_error(exc):
+    if isinstance(exc,RPCError): return f"JSON-RPC {exc.code}"
+    if isinstance(exc,aiohttp.ClientResponseError): return f"HTTP {exc.status}"
+    return type(exc).__name__
 
-async def rpc_probe(session):
-    # Stable known mint; read-only. Verify the actual required method.
+async def screen(session,mint):
     try:
-        rows=await rpc(session,"getTokenLargestAccounts",
-                       ["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",{"commitment":"confirmed"}])
-        return "PASS" if isinstance(rows,list) and rows else "FAIL (empty or invalid result)"
-    except aiohttp.ClientResponseError as exc:
-        return f"FAIL (HTTP {exc.status})"
+        account=await rpc(session,"getAccountInfo",[mint,{"encoding":"jsonParsed","commitment":"confirmed"}])
+        # Do not spend holder requests on unsupported programs or active authorities.
+        if not isinstance(account,dict) or account.get("owner")!=SPL:
+            return False,"unsupported token program or missing account"
+        info=account["data"]["parsed"]["info"]
+        if info["mintAuthority"] is not None or info["freezeAuthority"] is not None:
+            return False,"active mint/freeze authority"
+        largest,method=await largest_for(session,mint,account)
+        return assess(account,largest)
     except Exception as exc:
-        return f"FAIL ({type(exc).__name__})"
+        return False,"RPC holder check failed ("+safe_error(exc)+")"
+
+async def rpc_probe(session,mint=None):
+    if not mint:
+        return "PENDING (no Pump event mint available; retry after launches)"
+    try:
+        account=await rpc(session,"getAccountInfo",[mint,{"encoding":"jsonParsed","commitment":"confirmed"}])
+        if not isinstance(account,dict):
+            return "PENDING (mint not yet indexed)"
+        try:
+            rows,method=await largest_for(session,mint,account)
+            valid=isinstance(rows,list) and bool(rows) and all(int(row["amount"])>=0 for row in rows)
+            return "PASS ("+method+"; Pump mint)" if valid else "FAIL (invalid balances)"
+        except Exception as exc:
+            return "FAIL (mint info PASS; holders "+safe_error(exc)+")"
+    except Exception as exc:
+        return "FAIL (mint info "+safe_error(exc)+")"

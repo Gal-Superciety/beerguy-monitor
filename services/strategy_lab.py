@@ -302,7 +302,7 @@ def register_lab(app):
             if name=="/diagnostics":
                 async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
                     result=await quote(session,USDC,"So11111111111111111111111111111111111111112",1_000_000)
-                    rpc_result=await rpc_probe(session)
+                    rpc_result=await rpc_probe(session,next(iter(reversed(pump_feed.events)),None))
                 LOG.info("Jupiter read-only probe: %s","PASS" if result else "FAIL")
                 msg="Jupiter 1 USDC to SOL quote: "+("PASS" if result else "FAIL — check Railway logs")+"\nRPC holder check: "+rpc_result+"\nNo transaction signed or executed.\n"+text_report(snapshot(state))
             elif name in ("/start","/help"):
