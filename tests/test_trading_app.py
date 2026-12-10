@@ -11,7 +11,7 @@ def test_only_trading_commands(monkeypatch):
     monkeypatch.setattr(main,"settings",replace(main.settings,telegram_bot_token="123456:example",admin_telegram_id=42))
     app=main.build_application()
     names=set().union(*(h.commands for group in app.handlers.values() for h in group))
-    assert names=={"start","help","trade_start","trade_pause","status","strategies","positions","history"}
+    assert names=={"start","help","trade_start","trade_pause","status","strategies","positions","history","diagnostics"}
     assert len(app.job_queue.jobs())==1
 
 def test_independent_books():
@@ -37,3 +37,9 @@ def test_quote_validation():
     assert lab.validated_quote(d,"a","b",2)==99
     with pytest.raises(ValueError):
         lab.validated_quote(dict(d,transaction="signed"),"a","b",2)
+
+
+def test_status_includes_paused_and_scan_count():
+    s=lab.snapshot(lab.fresh(),3)
+    assert "[PAUSED]" in lab.text_report(s)
+    assert "Successful scans: 0" in lab.text_report(s)
