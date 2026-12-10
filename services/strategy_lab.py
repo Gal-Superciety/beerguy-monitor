@@ -11,7 +11,8 @@ from aiohttp import web
 from telegram.ext import CommandHandler
 from config import DATA_DIR, settings
 from services.paper_trading import collect, authorized, num, liq, price, MINT
-from services.paper_risk import screen
+from services.paper_risk import screen, rpc_probe
+from services import pump_feed
 
 LOG = logging.getLogger(__name__)
 PATH = DATA_DIR / "strategy_lab_v1.json"
@@ -195,6 +196,7 @@ def snapshot(state,now=None):
     return dict(mode="paper",started=state["started"],lastScan=state["last_scan"],
                 scans=state["scans"],errors=state["errors"],strategies=rows,
                 diagnostics=state.get("diagnostics",{}),
+                pumpStream=dict(pump_feed.status),
                 candidate=next((r["name"] for r in rows if r["qualified"]),None),
                 marketScope="Pump.fun and PumpSwap; SOL/USDC bridge allowed",
                 criteria=dict(days=30,closed=300,profitFactor=1.5,maxDrawdown=15),
@@ -268,6 +270,8 @@ def text_report(s):
     lines.append(f"Successful scans: {s['scans']} | Errors: {s['errors']}")
     d=s.get("diagnostics",{})
     if d: lines.append(f"Last scan: {d['mints']} mints | {d['pairs']} pairs | Pump pairs {d.get('pump_pairs','n/a')} | risk pass {d['risk_pass']}/{d['risk_checked']} | entry quotes {d['entry_quotes']} | exit quotes {d['exit_quotes']}")
+    stream=s.get("pumpStream",{})
+    lines.append(f"Pump stream: {'CONNECTED' if stream.get('connected') else 'OFFLINE'} | events {stream.get('received',0)}")
     lines.append("Qualified candidate: "+(s["candidate"] or "none yet"))
     return "\n".join(lines)
 
@@ -298,8 +302,9 @@ def register_lab(app):
             if name=="/diagnostics":
                 async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
                     result=await quote(session,USDC,"So11111111111111111111111111111111111111112",1_000_000)
+                    rpc_result=await rpc_probe(session)
                 LOG.info("Jupiter read-only probe: %s","PASS" if result else "FAIL")
-                msg="Jupiter 1 USDC to SOL quote: "+("PASS" if result else "FAIL — check Railway logs")+"\nNo transaction signed or executed.\n"+text_report(snapshot(state))
+                msg="Jupiter 1 USDC to SOL quote: "+("PASS" if result else "FAIL — check Railway logs")+"\nRPC holder check: "+rpc_result+"\nNo transaction signed or executed.\n"+text_report(snapshot(state))
             elif name in ("/start","/help"):
                 msg="Private strategy lab (paper only)\n/trade_start /trade_pause /status /strategies /positions /history /diagnostics"
             elif name=="/trade_start" and not os.getenv("JUPITER_API_KEY"):
@@ -339,7 +344,12 @@ async def start_http(app):
     await runner.setup()
     await web.TCPSite(runner,"0.0.0.0",int(os.getenv("PORT","8080"))).start()
     app.bot_data["http_runner"]=runner
+    app.bot_data["pump_feed_task"]=asyncio.create_task(pump_feed.listen())
 
 async def stop_http(app):
+    task=app.bot_data.pop("pump_feed_task",None)
+    if task:
+        task.cancel()
+        await asyncio.gather(task,return_exceptions=True)
     runner=app.bot_data.pop("http_runner",None)
     if runner: await runner.cleanup()

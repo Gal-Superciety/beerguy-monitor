@@ -1,5 +1,8 @@
 """Conservative read-only SPL mint screening; not a rug-pull guarantee."""
 from config import settings
+import logging
+import aiohttp
+LOG=logging.getLogger(__name__)
 
 SPL = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 MAX_SINGLE_SHARE = 0.30
@@ -42,5 +45,19 @@ async def screen(session, mint):
         account = await rpc(session, "getAccountInfo", [mint, {"encoding":"jsonParsed","commitment":"confirmed"}])
         largest = await rpc(session, "getTokenLargestAccounts", [mint, {"commitment":"confirmed"}])
         return assess(account, largest)
-    except Exception:
-        return False, "RPC unavailable"
+    except aiohttp.ClientResponseError as exc:
+        return False, f"RPC HTTP {exc.status}"
+    except Exception as exc:
+        return False, f"RPC unavailable ({type(exc).__name__})"
+
+
+async def rpc_probe(session):
+    # Stable known mint; read-only. Verify the actual required method.
+    try:
+        rows=await rpc(session,"getTokenLargestAccounts",
+                       ["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",{"commitment":"confirmed"}])
+        return "PASS" if isinstance(rows,list) and rows else "FAIL (empty or invalid result)"
+    except aiohttp.ClientResponseError as exc:
+        return f"FAIL (HTTP {exc.status})"
+    except Exception as exc:
+        return f"FAIL ({type(exc).__name__})"
