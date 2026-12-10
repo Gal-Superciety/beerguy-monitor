@@ -8,6 +8,7 @@ from services.replies import match_reply
 from services.price import price_text
 from services.community import handle_auto_reply, welcome_new_members, goodbye_member
 from services.moderation import moderate_message
+from services.paper_trading import register_paper
 from services.leaderboard import handle_leaderboard_activity, schedule_weekly_report
 logging.basicConfig(level=logging.INFO)
 async def fixed_replies(update, context):
@@ -30,6 +31,7 @@ def build_application():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_auto_reply), group=2)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, fixed_replies), group=3)
     schedule_weekly_report(app)
+    register_paper(app)
     return app
 def main(): build_application().run_polling(close_loop=False)
 if __name__ == '__main__': main()
