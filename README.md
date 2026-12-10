@@ -118,3 +118,7 @@ Commands:
 - `/leaderboard_resume` resumes scoring (admin only).
 
 The bot automatically posts the weekly leaderboard to `TELEGRAM_GROUP_CHAT_ID` on the configured day/hour, then resets weekly points for the next week.
+
+## Private paper trading (experimental)
+
+Simulation only, no wallet or transaction signing. Starts paused. In a private chat, the configured `ADMIN_TELEGRAM_ID` can use `/paper_start`, `/paper_pause` (stops new entries but monitors exits), `/paper_status`, `/paper_positions`, `/paper_history`. The scanner polls DexScreener latest profiles and listed Solana pairs every 45 seconds when active. This is not a complete Pump.fun launch feed. It uses rule-based filters, not an AI model; no holder concentration or token authority checks yet. Simulated 50 USD starting balance, 5 USD per entry, maximum three open positions; modeled cost of 2% plus 0.05 USD each side, net stop -10%, target +20%, one-hour exit and entry halt below 40 USD estimated equity. Missing prices remain stale and can block new entries. Quotes are indicative and not proof of executable returns. Set `PAPER_STATE_PATH` to a persistent mounted volume path to preserve state across Railway deployments. Run `pytest tests/test_paper_trading.py` before deployment.
