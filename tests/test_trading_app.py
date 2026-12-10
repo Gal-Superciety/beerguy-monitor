@@ -12,7 +12,7 @@ def test_only_trading_commands(monkeypatch):
     app=main.build_application()
     names=set().union(*(h.commands for group in app.handlers.values() for h in group))
     assert names=={"start","help","trade_start","trade_pause","status","strategies","positions","history","diagnostics"}
-    assert len(app.job_queue.jobs())==1
+    assert len(app.job_queue.jobs())==2
 
 def test_independent_books():
     s=lab.fresh()

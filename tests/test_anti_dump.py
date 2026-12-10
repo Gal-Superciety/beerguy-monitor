@@ -31,6 +31,7 @@ def test_migration_preserves_positions_and_results(tmp_path,monkeypatch):
     s["schema"]=2
     s["started"]=100
     del s["books"]["Anti-Dump"]
+    del s["books"]["Fast Momentum"]
     b=s["books"]["Balanced"]
     b["enabled"]=True
     b["cash"]=45000000
