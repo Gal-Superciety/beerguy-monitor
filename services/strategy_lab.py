@@ -53,13 +53,34 @@ def save(state):
     tmp.write_text(json.dumps(state,allow_nan=False))
     os.replace(tmp,PATH)
 
+SOL = "So11111111111111111111111111111111111111112"
+
+def pump_venue(label):
+    normalized="".join(c for c in str(label).lower() if c.isalnum())
+    return {"pumpfun":"Pump.fun","pumpfunamm":"PumpSwap","pumpswap":"PumpSwap"}.get(normalized)
+
+def route_venue(data, mint):
+    # Every leg touching the meme token must use Pump. Only SOL/USDC
+    # conversion legs can use another venue.
+    venues=set()
+    for leg in data.get("routePlan",[]):
+        info=leg.get("swapInfo") or {}
+        a,b=info.get("inputMint"),info.get("outputMint")
+        if not a or not b: return None
+        if mint in (a,b):
+            venue=pump_venue(info.get("label"))
+            if not venue: return None
+            venues.add(venue)
+        elif not {a,b} <= {SOL,USDC}: return None
+    return next(iter(venues)) if len(venues)==1 else None
+
 def eligible(p,cfg,now):
     tx=(p.get("txns") or {}).get("m5") or {}
     b,s=num(tx.get("buys")),num(tx.get("sells"))
     change=num((p.get("priceChange") or {}).get("m5"))
     age=now-num(p.get("pairCreatedAt"))/1000
     mint=(p.get("baseToken") or {}).get("address","")
-    return (p.get("chainId")=="solana" and mint!=USDC and bool(MINT.fullmatch(mint))
+    return (p.get("chainId")=="solana" and pump_venue(p.get("dexId")) is not None and mint not in (USDC,SOL) and bool(MINT.fullmatch(mint))
             and price(p)>0 and liq(p)>=cfg.liquidity and 300<=age<=86400
             and b>=15 and s>=5 and b>=1.3*s
             and num((p.get("volume") or {}).get("m5"))>=1000 and 2<=change<=25)
@@ -73,7 +94,7 @@ def validated_quote(d,source,dest,amount):
     if out<=0 or not 0<minimum<=out: raise ValueError("Invalid output")
     return minimum
 
-async def quote(session,source,dest,amount):
+async def quote(session,source,dest,amount,required_venue=None,with_venue=False):
     key=os.getenv("JUPITER_API_KEY","")
     if not key:
         LOG.warning("Jupiter quote unavailable: missing API key")
@@ -84,7 +105,16 @@ async def quote(session,source,dest,amount):
                                        "amount":str(amount),"slippageBps":"100"},
                                timeout=aiohttp.ClientTimeout(total=8)) as r:
             r.raise_for_status()
-            return validated_quote(await r.json(),source,dest,amount)
+            data=await r.json()
+            minimum=validated_quote(data,source,dest,amount)
+            if required_venue or with_venue:
+                mint=dest if source==USDC else source
+                venue=route_venue(data,mint)
+                if not venue or (required_venue and venue!=required_venue):
+                    LOG.info("Paper quote rejected: not requested Pump venue")
+                    return None
+                if with_venue: return minimum,venue
+            return minimum
     except aiohttp.ClientResponseError as exc:
         LOG.warning("Jupiter quote HTTP %s", exc.status)
     except (ValueError, KeyError, TypeError):
@@ -118,7 +148,8 @@ def mark(b,cfg,mint,out,now):
             else "timeout" if now-p["entered"]>=3600 else None)
     if not reason: return None
     trade=dict(mint=mint,symbol=p["symbol"],pnl=value-p["cost"],
-               cost=p["cost"],proceeds=value,closed=now,reason=reason)
+               cost=p["cost"],proceeds=value,closed=now,reason=reason,
+               venue=p.get("venue","legacy"),exit_venue=p.get("exit_venue","legacy"))
     b["cash"]+=value
     del b["positions"][mint]
     b["trades"].append(trade)
@@ -158,19 +189,21 @@ def snapshot(state,now=None):
                          unknown=unknown,enabled=b["enabled"],halted=b["halted"],qualified=valid,
                          order=cfg.order/1e6,target=cfg.target*100,stop=cfg.stop*100,
                          liquidity=cfg.liquidity,curve=b["curve"][-288:],
-                         recent=[dict(symbol=t["symbol"],pnl=t["pnl"]/1e6,reason=t["reason"],closed=t["closed"])
+                         recent=[dict(symbol=t["symbol"],pnl=t["pnl"]/1e6,reason=t["reason"],closed=t["closed"],venue=t.get("venue","legacy"),exitVenue=t.get("exit_venue","legacy"))
                                  for t in b["trades"][-10:]][::-1]))
     rows.sort(key=lambda r:r["returnPct"],reverse=True)
     return dict(mode="paper",started=state["started"],lastScan=state["last_scan"],
                 scans=state["scans"],errors=state["errors"],strategies=rows,
                 diagnostics=state.get("diagnostics",{}),
                 candidate=next((r["name"] for r in rows if r["qualified"]),None),
+                marketScope="Pump.fun and PumpSwap; SOL/USDC bridge allowed",
                 criteria=dict(days=30,closed=300,profitFactor=1.5,maxDrawdown=15),
                 quoteSource="Jupiter V2 quote-only; 1% slippage threshold + 0.05 USDC reserve per side")
 
 async def scan(state,session):
     union={m:p for b in state["books"].values() for m,p in b["positions"].items()}
     mints,pairs=await collect(session,{"positions":union})
+    pump_pairs=sum(pump_venue(p.get("dexId")) is not None for p in pairs)
     risk_pass=0
     entry_quotes=0
     exit_quotes=0
@@ -178,7 +211,14 @@ async def scan(state,session):
     for name,b in state["books"].items():
         cfg=STRATEGIES[name]
         for mint,p in list(b["positions"].items()):
-            out=await quote(session,mint,USDC,p["qty"])
+            # Existing legacy positions can still close; Pump positions must
+            # exit via Pump.fun or PumpSwap (migration may change the venue).
+            if p.get("venue"):
+                quoted=await quote(session,mint,USDC,p["qty"],with_venue=True)
+                out=quoted[0] if quoted else None
+                if quoted: p["exit_venue"]=quoted[1]
+            else:
+                out=await quote(session,mint,USDC,p["qty"])
             t=mark(b,cfg,mint,out,time.time())
             if t: events.append(f"{name} SELL {t['symbol']} {t['pnl']/1e6:+.2f} USDC")
         sample(b,time.time())
@@ -201,31 +241,33 @@ async def scan(state,session):
             continue
         risk_pass+=1
         for n,b,cfg in candidates:
-            qty=await quote(session,USDC,mint,cfg.order-RESERVE)
+            venue=pump_venue(p.get("dexId"))
+            qty=await quote(session,USDC,mint,cfg.order-RESERVE,required_venue=venue)
             if not qty: continue
             entry_quotes+=1
-            exit_quote=await quote(session,mint,USDC,qty)
+            exit_quote=await quote(session,mint,USDC,qty,required_venue=venue)
             if exit_quote is None: continue
             exit_quotes+=1
             exit_value=max(0,exit_quote-RESERVE)
             if exit_value/cfg.order-1<=cfg.stop: continue
             if enter(b,cfg,mint,p["baseToken"].get("symbol","?"),qty,exit_value,time.time()):
-                events.append(f"{n} BUY {p['baseToken'].get('symbol','?')} {cfg.order/1e6:.2f} USDC")
+                b["positions"][mint]["venue"]=venue
+                events.append(f"{n} {venue} BUY {p['baseToken'].get('symbol','?')} {cfg.order/1e6:.2f} USDC")
             sample(b,time.time())
     state["last_scan"]=time.time()
     state["scans"]+=1
-    state["diagnostics"]=dict(mints=len(mints),pairs=len(pairs),risk_checked=len(checked),risk_pass=risk_pass,entry_quotes=entry_quotes,exit_quotes=exit_quotes,events=len(events))
+    state["diagnostics"]=dict(mints=len(mints),pairs=len(pairs),pump_pairs=pump_pairs,risk_checked=len(checked),risk_pass=risk_pass,entry_quotes=entry_quotes,exit_quotes=exit_quotes,events=len(events))
     LOG.info("Paper scan #%s: %s",state["scans"],state["diagnostics"])
     return events
 
 def text_report(s):
-    lines=["BeerGuy Strategy Lab | PAPER ONLY"]
+    lines=["BeerGuy Strategy Lab | PAPER ONLY","Market: Pump.fun + PumpSwap"]
     for r in s["strategies"]:
         mode="HALTED" if r["halted"] else "ACTIVE" if r["enabled"] else "PAUSED"
         lines.append(f"{r['name']} [{mode}]: {r['equity']:.2f} USDC | {r['returnPct']:+.2f}% | closed {r['closed']} | DD {r['drawdown']:.2f}% | unknown {r['unknown']}")
     lines.append(f"Successful scans: {s['scans']} | Errors: {s['errors']}")
     d=s.get("diagnostics",{})
-    if d: lines.append(f"Last scan: {d['mints']} mints | {d['pairs']} pairs | risk pass {d['risk_pass']}/{d['risk_checked']} | entry quotes {d['entry_quotes']} | exit quotes {d['exit_quotes']}")
+    if d: lines.append(f"Last scan: {d['mints']} mints | {d['pairs']} pairs | Pump pairs {d.get('pump_pairs','n/a')} | risk pass {d['risk_pass']}/{d['risk_checked']} | entry quotes {d['entry_quotes']} | exit quotes {d['exit_quotes']}")
     lines.append("Qualified candidate: "+(s["candidate"] or "none yet"))
     return "\n".join(lines)
 
