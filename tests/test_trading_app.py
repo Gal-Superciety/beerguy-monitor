@@ -11,7 +11,7 @@ def test_only_trading_commands(monkeypatch):
     monkeypatch.setattr(main,"settings",replace(main.settings,telegram_bot_token="123456:example",admin_telegram_id=42))
     app=main.build_application()
     names=set().union(*(h.commands for group in app.handlers.values() for h in group))
-    assert names=={"start","help","trade_start","trade_pause","status","strategies","positions","history","diagnostics"}
+    assert names=={"start","help","trade_start","trade_pause","status","strategies","positions","history","diagnostics","analysis"}
     assert len(app.job_queue.jobs())==2
 
 def test_independent_books():
