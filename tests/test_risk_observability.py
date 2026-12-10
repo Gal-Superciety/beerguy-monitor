@@ -13,7 +13,7 @@ def test_missing_quote_not_loss_and_recovery():
     assert b["dd"]==0 and not b["halted"]
     assert lab.unknown_positions(b,110)==1 and lab.equity(b) is None
     assert b["positions"]["mint"]["last_known_value"]==9700000
-    lab.mark(b,lab.STRATEGIES["Aggressive"],"mint",9950000,120)
+    lab.mark(b,lab.STRATEGIES["Aggressive"],"mint",10000000,120)
     lab.sample(b,120)
     assert b["verified_dd"]>0 and b["verified_dd"]<.01
 
@@ -42,3 +42,16 @@ def test_market_warning():
     now={"at":300,"liquidity":80,"price":.8,"share":.3}
     flags=lab.market_warnings(now,[old],{"txns":{"m5":{"sells":20}}})
     assert set(flags)=={"reported_liquidity_drop","rapid_price_drop","multi_minute_decline","sell_count_pressure"}
+
+
+import pytest
+from services import paper_risk as risk
+
+@pytest.mark.asyncio
+async def test_creator_balance_checked(monkeypatch):
+    async def rpc(*args):
+        return [{"pubkey":"a","account":{"data":{"parsed":{"info":{"owner":"dev","mint":"mint","tokenAmount":{"amount":"42"}}}}}}]
+    monkeypatch.setattr(risk,"rpc",rpc)
+    assert await risk.creator_balance(None,"mint","dev")==42
+    with pytest.raises(ValueError):
+        await risk.creator_balance(None,"mint","other")
