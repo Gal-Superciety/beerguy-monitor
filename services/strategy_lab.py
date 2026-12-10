@@ -10,7 +10,7 @@ import aiohttp
 from aiohttp import web
 from telegram.ext import CommandHandler
 from config import DATA_DIR, settings
-from services.paper_trading import collect, authorized, num, liq, price, MINT
+from services.paper_trading import collect, authorized, num, liq, price, MINT, get
 from services.paper_risk import screen, rpc_probe, creator_balance
 from services import pump_feed, trade_flow
 
@@ -45,6 +45,7 @@ STRATEGIES = {
     "Balanced": Strategy(5_000_000,.30,-.12,10_000,300,.10,8,3,400,55),
     "Aggressive": Strategy(10_000_000,.60,-.20,5_000,60,.15,5,2,200,45),
     "Anti-Dump": Strategy(5_000_000,.20,-.08,20_000,600,.05,12,5,750,65),
+    "Fast Momentum": Strategy(5_000_000,.20,-.08,10_000,60,.05,8,3,400,55),
 }
 
 def new_book():
@@ -52,7 +53,7 @@ def new_book():
                 trades=[],seen=[],peak=START,dd=0.0,curve=[],started=0)
 
 def fresh():
-    return dict(schema=3,started=0,last_scan=0,scans=0,errors=0,
+    return dict(schema=4,started=0,last_scan=0,scans=0,errors=0,
                 observations={},books={name:new_book() for name in STRATEGIES})
 
 def load():
@@ -71,7 +72,7 @@ def load():
                     if b["enabled"]: b["started"]=state["started"]
         return state
     state=json.loads(PATH.read_text())
-    if state.get("schema")==2 and set(state.get("books",{}))==set(STRATEGIES)-{"Anti-Dump"}:
+    if state.get("schema")==2 and set(state.get("books",{}))==set(STRATEGIES)-{"Anti-Dump","Fast Momentum"}:
         state["schema"]=3
         state["observations"]={}
         for b in state["books"].values(): b.setdefault("started",state["started"])
@@ -79,7 +80,13 @@ def load():
         b["enabled"]=any(x["enabled"] for x in state["books"].values())
         b["started"]=time.time() if b["enabled"] else 0
         state["books"]["Anti-Dump"]=b
-    if state.get("schema")!=3 or set(state.get("books",{}))!=set(STRATEGIES):
+    if state.get("schema")==3 and set(state.get("books",{}))==set(STRATEGIES)-{"Fast Momentum"}:
+        state["schema"]=4
+        b=new_book()
+        b["enabled"]=any(x["enabled"] for x in state["books"].values())
+        b["started"]=time.time() if b["enabled"] else 0
+        state["books"]["Fast Momentum"]=b
+    if state.get("schema")!=4 or set(state.get("books",{}))!=set(STRATEGIES):
         raise ValueError("Invalid experiment state")
     return state
 
@@ -186,7 +193,7 @@ def strategy_rejection(name,p,cfg,now,previous):
     return reason
 
 def roundtrip_ok(name,cfg,exit_value):
-    limit=.04 if name=="Anti-Dump" else -cfg.stop
+    limit=.04 if name in ("Anti-Dump","Fast Momentum") else -cfg.stop
     return exit_value/cfg.order-1>-limit
 
 def eligible(p,cfg,now):
@@ -331,7 +338,7 @@ def snapshot(state,now=None):
     return dict(mode="paper",experiment="memecoin-v2",started=state["started"],lastScan=state["last_scan"],
                 scans=state["scans"],errors=state["errors"],strategies=rows,
                 diagnostics=state.get("diagnostics",{}),
-                pumpStream=dict(pump_feed.status),exitTelemetry=state.get("exit_telemetry",{}),
+                pumpStream=dict(pump_feed.status),exitTelemetry=state.get("exit_telemetry",{}),fastTelemetry=state.get("fast_telemetry",{}),
                 candidate=next((r["name"] for r in rows if r["qualified"]),None),
                 marketScope="Pump.fun and PumpSwap; SOL/USDC bridge allowed",
                 criteria=dict(days=30,closed=300,profitFactor=1.5,maxDrawdown=15),
@@ -403,6 +410,7 @@ async def scan(state,session):
     for p in pairs:
         if not pump_venue(p.get("dexId")): continue
         for name,cfg in STRATEGIES.items():
+            if name=="Fast Momentum": continue
             reason=strategy_rejection(name,p,cfg,observed_at,previous) or "preliminary_pass"
             rejected[name][reason]=rejected[name].get(reason,0)+1
     # Bound entry work, prefer candidates with stronger activity scores.
@@ -414,7 +422,7 @@ async def scan(state,session):
         mint=(p.get("baseToken") or {}).get("address","")
         if mint in checked: continue
         candidates=[(n,b,STRATEGIES[n]) for n,b in state["books"].items()
-                    if b["enabled"] and not b["halted"] and mint not in b["seen"]
+                    if n!="Fast Momentum" and b["enabled"] and not b["halted"] and mint not in b["seen"]
                     and len(b["positions"])<MAX_POS and b["cash"]>=STRATEGIES[n].order
                     and all(x["value"] is not None and time.time()-x["quoted"]<=180 for x in b["positions"].values())
                     and not strategy_rejection(n,p,STRATEGIES[n],observed_at,previous)]
@@ -486,6 +494,103 @@ async def scan(state,session):
     LOG.info("Paper scan #%s: %s",state["scans"],state["diagnostics"])
     return events
 
+
+FAST_NAME="Fast Momentum"
+FAST_BUDGET=5.0
+FAST_INTERVAL=10
+FAST_MAX_EVENT_AGE=300
+FAST_MAX_OPEN=1
+
+def fast_candidate(state,now):
+    b=state["books"][FAST_NAME]
+    if not b["enabled"] or b["halted"] or b["positions"] or b["cash"]<STRATEGIES[FAST_NAME].order:
+        return None
+    if not pump_feed.status.get("connected") or not all_fresh(state,now):
+        return None
+    # Reserve capacity for exits in all portfolios.
+    if any(now-p.get("quoted",0)>5 for book in state["books"].values() for p in book["positions"].values()):
+        return None
+    if now-state.get("fast_last_attempt",0)<FAST_INTERVAL: return None
+    recent=state.get("fast_seen",{})
+    for mint,(at,kind) in reversed(pump_feed.events.items()):
+        age=now-at
+        if age<0 or age>FAST_MAX_EVENT_AGE or (kind=="create" and age<60): continue
+        if mint in b["seen"] or now-recent.get(mint,0)<30: continue
+        return mint,at,kind
+    return None
+
+async def fast_market(session,mint):
+    rows=await get(session,"/tokens/v1/solana/"+mint)
+    if not isinstance(rows,list): raise ValueError("Invalid market response")
+    return [p for p in rows if isinstance(p,dict) and (p.get("baseToken") or {}).get("address")==mint]
+
+async def fast_scan(state,session):
+    now=time.time()
+    candidate=fast_candidate(state,now)
+    if not candidate: return []
+    mint,event_at,kind=candidate
+    state["fast_last_attempt"]=now
+    recent=state.setdefault("fast_seen",{})
+    state["fast_seen"]={k:v for k,v in recent.items() if now-v<=FAST_MAX_EVENT_AGE}
+    state["fast_seen"][mint]=now
+    telemetry=state.setdefault("fast_telemetry",{"attempts":0,"entries":0,"reasons":{},"maxDecisionSec":0})
+    telemetry["attempts"]+=1
+    started=time.monotonic()
+    def finish(reason):
+        elapsed=round(time.monotonic()-started,3)
+        telemetry["lastDecisionSec"]=elapsed
+        telemetry["lastEventAgeSec"]=round(time.time()-event_at,2)
+        telemetry["maxDecisionSec"]=max(telemetry["maxDecisionSec"],elapsed)
+        reasons=telemetry["reasons"]
+        reasons[reason]=reasons.get(reason,0)+1
+        LOG.info("Fast paper decision %s %s %.3fs",mint,reason,elapsed)
+        return []
+    cfg=STRATEGIES[FAST_NAME]
+    b=state["books"][FAST_NAME]
+    async def evaluate():
+        # Market data and required on-chain security screening independently.
+        market,risk=await asyncio.gather(fast_market(session,mint),screen(session,mint),return_exceptions=True)
+        if isinstance(risk,BaseException) or not risk[0]: return finish("risk_rejected_or_unknown")
+        if isinstance(market,BaseException): return finish("market_unavailable")
+        eligible_pairs=[]
+        for p in market:
+            if rejection(p,cfg,time.time()): continue
+            if num((p.get("priceChange") or {}).get("m5"))>20: continue
+            if observation(p,time.time())["share"]<.60: continue
+            history=state.get("market_history",{}).get(observation_key(p),[])
+            if market_warnings(observation(p,time.time()),history,p): continue
+            eligible_pairs.append(p)
+        if not eligible_pairs: return finish("no_eligible_indexed_pair")
+        p=max(eligible_pairs,key=liq)
+        venue=pump_venue(p.get("dexId"))
+        if not all_fresh(state,time.time()): return finish("exit_priority")
+        # Indexed whale check and buy quote can overlap. No missing-risk bypass.
+        flow,qty=await asyncio.gather(trade_flow.inspect(session,p.get("pairAddress"),mint,liq(p)),
+                      quote(session,USDC,mint,cfg.order-RESERVE,required_venue=venue))
+        if flow and flow["flags"]: return finish("indexed_sell_warning")
+        if not qty: return finish("buy_quote_missing")
+        exit_quote=await quote(session,mint,USDC,qty,required_venue=venue)
+        if exit_quote is None: return finish("sell_quote_missing")
+        value=max(0,exit_quote-RESERVE)
+        if not roundtrip_ok(FAST_NAME,cfg,value): return finish("roundtrip_cost")
+        if not all_fresh(state,time.time()): return finish("exit_priority")
+        if time.monotonic()-started>FAST_BUDGET: return finish("deadline")
+        if not enter(b,cfg,mint,p["baseToken"].get("symbol","?"),qty,value,time.time()): return finish("entry_blocked")
+        pos=b["positions"][mint]
+        pos.update(venue=venue,score=token_score(p,cfg),decision_sec=round(time.monotonic()-started,3),
+                   event_age_sec=round(time.time()-event_at,2))
+        telemetry["entries"]+=1
+        finish("entered")
+        sample(b,time.time())
+        return [f"{FAST_NAME} {venue} BUY {pos['symbol']} {cfg.order/1e6:.2f} USDC | decision {pos['decision_sec']:.2f}s | event age {pos['event_age_sec']:.1f}s | PAPER\nhttps://dexscreener.com/solana/{mint}"]
+    try:
+        return await asyncio.wait_for(evaluate(),timeout=FAST_BUDGET)
+    except asyncio.TimeoutError:
+        return finish("deadline")
+    except Exception as exc:
+        LOG.warning("Fast paper candidate failed: %s",type(exc).__name__)
+        return finish("candidate_error")
+
 def text_report(s):
     lines=["BeerGuy Strategy Lab | PAPER ONLY | memecoin-v2","Market: Pump.fun + PumpSwap"]
     for r in s["strategies"]:
@@ -501,6 +606,8 @@ def text_report(s):
     if d: lines.append(f"Indexed trades: checked {d.get('flow_checks',0)} | unknown {d.get('flow_unknown',0)} | blocked {d.get('flow_rejections',0)}")
     et=s.get("exitTelemetry",{})
     if et: lines.append(f"Exit quotes: {et['attempts']} attempts | {et['missing']} missing | max gap {et['max_gap_s']:.1f}s | max latency {et['max_latency_s']:.1f}s")
+    ft=s.get("fastTelemetry",{})
+    if ft: lines.append(f"Fast: attempts {ft['attempts']} | entries {ft['entries']} | last decision {ft.get('lastDecisionSec',0):.2f}s | event age {ft.get('lastEventAgeSec',0):.1f}s")
     stream=s.get("pumpStream",{})
     lines.append(f"Pump stream: {'CONNECTED' if stream.get('connected') else 'OFFLINE'} | events {stream.get('received',0)}")
     lines.append("Qualified candidate: "+(s["candidate"] or "none yet"))
@@ -522,6 +629,17 @@ def register_lab(app):
                 state["errors"]+=1
                 save(state)
                 return
+        if events:
+            await context.bot.send_message(settings.admin_telegram_id,"\n".join(events)[:3900])
+
+    async def fast_tick(context):
+        if lock.locked(): return
+        async with lock:
+            state=load()
+            if not fast_candidate(state,time.time()): return
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=FAST_BUDGET)) as session:
+                events=await fast_scan(state,session)
+            save(state)
         if events:
             await context.bot.send_message(settings.admin_telegram_id,"\n".join(events)[:3900])
 
@@ -559,6 +677,7 @@ def register_lab(app):
     for name in ("start","help","trade_start","trade_pause","status","strategies","positions","history","diagnostics"):
         app.add_handler(CommandHandler(name,command))
     app.job_queue.run_repeating(tick,interval=10,first=5,name="strategy_lab",job_kwargs={"max_instances":1,"coalesce":True})
+    app.job_queue.run_repeating(fast_tick,interval=3,first=7,name="fast_momentum",job_kwargs={"max_instances":1,"coalesce":True})
 
 def resume_requested_books(state,now):
     """One-time owner-requested paper resume; never bypass current risk limits."""
