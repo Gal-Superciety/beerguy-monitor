@@ -93,22 +93,62 @@ async def get(session, path):
         response.raise_for_status()
         return await response.json()
 
-async def collect(session, state):
-    profiles = await get(session, "/token-profiles/latest/v1")
-    if not isinstance(profiles, list):
-        raise ValueError("Unexpected profiles response")
-    mints = list(state["positions"])
-    for item in profiles:
-        mint = item.get("tokenAddress", "")
-        if item.get("chainId") == "solana" and MINT.fullmatch(mint) and mint not in mints:
-            mints.append(mint)
-    pairs = []
-    for i in range(0, len(mints), 30):
-        result = await get(session, "/tokens/v1/solana/"+",".join(mints[i:i+30]))
-        if not isinstance(result, list):
+DISCOVERY_PATHS = ("/token-profiles/latest/v1", "/token-boosts/latest/v1", "/token-boosts/top/v1")
+GECKO = "https://api.geckoterminal.com/api/v2/networks/solana/new_pools"
+
+def discovery_mints(items, gecko=False):
+    if not isinstance(items,list):
+        raise ValueError("Invalid discovery response")
+    result=[]
+    for item in items:
+        if not isinstance(item,dict): continue
+        if gecko:
+            relation=(item.get("relationships") or {}).get("base_token") or {}
+            token=(relation.get("data") or {}).get("id","")
+            mint=token.removeprefix("solana_") if isinstance(token,str) and token.startswith("solana_") else ""
+        else:
+            mint=item.get("tokenAddress","") if item.get("chainId")=="solana" else ""
+        if isinstance(mint,str) and MINT.fullmatch(mint): result.append(mint)
+    return list(dict.fromkeys(result))
+
+async def discover(session, state):
+    async def dex(path):
+        return discovery_mints(await get(session,path))
+    async def gecko():
+        async with session.get(GECKO,params={"page":"1"}) as response:
+            response.raise_for_status()
+            return discovery_mints((await response.json()).get("data"),True)
+    results=await asyncio.gather(*(dex(p) for p in DISCOVERY_PATHS),gecko(),return_exceptions=True)
+    names=("profiles","boosts_latest","boosts_top","new_pools")
+    counts={}
+    mints=list(state["positions"])
+    # Round-robin source results so promoted profiles cannot monopolize discovery.
+    lists=[]
+    for name,result in zip(names,results):
+        if isinstance(result,BaseException):
+            counts[name]=-1
+            LOG.warning("Discovery feed %s unavailable: %s",name,type(result).__name__)
+        else:
+            counts[name]=len(result)
+            lists.append(result)
+    if not lists and not mints:
+        raise RuntimeError("All discovery feeds unavailable")
+    for i in range(max((len(x) for x in lists),default=0)):
+        for items in lists:
+            if i<len(items) and items[i] not in mints and len(mints)<120:
+                mints.append(items[i])
+    return mints,counts
+
+async def collect(session,state):
+    mints,counts=await discover(session,state)
+    pairs=[]
+    for i in range(0,len(mints),30):
+        result=await get(session,"/tokens/v1/solana/"+",".join(mints[i:i+30]))
+        if not isinstance(result,list):
             raise ValueError("Unexpected pairs response")
-        pairs.extend(p for p in result if p.get("chainId") == "solana")
-    return mints, pairs
+        pairs.extend(p for p in result if p.get("chainId")=="solana")
+    LOG.info("Discovery feed counts: %s | unique mints %s",counts,len(mints))
+    return mints,pairs
 
 def equity(state):
     return state["cash"]+sum(net_value(p,p["mark"]) for p in state["positions"].values())

@@ -195,8 +195,10 @@ async def scan(state,session):
         if not candidates: continue
         if len(checked)>=5: break
         checked.add(mint)
-        ok,_=await screen(session,mint)
-        if not ok: continue
+        ok,reason=await screen(session,mint)
+        if not ok:
+            LOG.info("Paper risk reject: %s",reason)
+            continue
         risk_pass+=1
         for n,b,cfg in candidates:
             qty=await quote(session,USDC,mint,cfg.order-RESERVE)
