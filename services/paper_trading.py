@@ -14,7 +14,7 @@ from services.paper_risk import screen
 
 LOG = logging.getLogger(__name__)
 API = "https://api.dexscreener.com"
-PATH = Path(os.getenv("PAPER_STATE_PATH", str(DATA_DIR / "paper_trading.json")))
+PATH = DATA_DIR / "trading_v2.json"
 MINT = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 ORDER = 5.0
 COST = 0.02
@@ -149,7 +149,7 @@ def report(state):
     pnl = sum(t["pnl"] for t in trades)
     wins = sum(t["pnl"] > 0 for t in trades)
     stale = sum(now-p["marked_at"] > 120 for p in state["positions"].values())
-    return (f"BeerGuy | PAPER ONLY\nEntries: {'ON' if state['enabled'] else 'PAUSED'}"
+    return (f"BeerGuy Trading | PAPER ONLY\nEntries: {'ON' if state['enabled'] else 'PAUSED'}"
             f"\nCash: {state['cash']:.2f} USD\nEstimated equity: {equity(state):.2f} USD"
             f"\nRealized P/L: {pnl:+.2f} USD\nClosed: {len(trades)} | Wins: {wins}"
             f"\nOpen: {len(state['positions'])} | Stale: {stale}"
@@ -207,26 +207,36 @@ def register_paper(app):
         async with lock:
             try:
                 state = load()
-                if name == "/paper_start":
+                if name in ("/start", "/help"):
+                    message = ("BeerGuy Trading — simulation only\n"
+                               "/trade_start — enable simulated entries\n"
+                               "/trade_pause — pause new entries; monitor exits\n"
+                               "/status — balance and results\n"
+                               "/positions — open simulated positions\n"
+                               "/history — closed trades")
+                    await update.effective_message.reply_text(message)
+                    return
+                if name == "/trade_start":
                     if equity(state) > 40:
                         state["enabled"] = True
                     save(state)
-                elif name == "/paper_pause":
+                elif name == "/trade_pause":
                     state["enabled"] = False
                     save(state)
                 message = report(state)
-                if name == "/paper_positions":
+                if name == "/positions":
                     message = "\n".join(
                         f"{p['symbol']} | est. P/L {net_value(p,p['mark'])-p['cost']:+.2f} USD | {int(time.time()-p['marked_at'])}s old"
                         for p in state["positions"].values()) or "No open paper positions."
-                if name == "/paper_history":
+                if name == "/history":
                     message = "\n".join(f"{t['symbol']} | {t['pnl']:+.2f} USD | {t['reason']}" for t in state["trades"][-15:]) or "No closed paper trades."
             except Exception:
                 LOG.exception("Paper command failed")
                 message = "Paper state unavailable. Inspect logs."
         await update.effective_message.reply_text(message)
 
-    for name in ("paper_start","paper_pause","paper_status","paper_positions","paper_history"):
+    for name in ("start","help","trade_start","trade_pause","status","positions","history"):
         app.add_handler(CommandHandler(name,command))
-    if app.job_queue:
-        app.job_queue.run_repeating(tick,interval=45,first=5,name="paper_market_scan")
+    if not app.job_queue:
+        raise RuntimeError("Trading scheduler unavailable")
+    app.job_queue.run_repeating(tick,interval=45,first=5,name="paper_market_scan")

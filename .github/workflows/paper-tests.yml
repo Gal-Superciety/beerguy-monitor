@@ -1,7 +1,7 @@
-name: Paper trading tests
+name: Trading-only tests
 on:
   push:
-    branches: [paper-trading-v1]
+    branches: [paper-trading-v1, main]
   pull_request:
     branches: [main]
 permissions:
@@ -15,4 +15,4 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt
-      - run: python -m pytest -q tests/test_paper_trading.py
+      - run: python -m pytest -q
