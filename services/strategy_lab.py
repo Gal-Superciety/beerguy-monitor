@@ -560,8 +560,37 @@ def register_lab(app):
         app.add_handler(CommandHandler(name,command))
     app.job_queue.run_repeating(tick,interval=10,first=5,name="strategy_lab",job_kwargs={"max_instances":1,"coalesce":True})
 
+def resume_requested_books(state,now):
+    """One-time owner-requested paper resume; never bypass current risk limits."""
+    key="resume_balanced_aggressive_20261210"
+    if key in state: return state[key]
+    results={}
+    for name in ("Balanced","Aggressive"):
+        b=state["books"][name]
+        if b["enabled"] and not b["halted"]:
+            results[name]="already active"
+            continue
+        if not b["halted"]:
+            results[name]="paused manually; unchanged"
+            continue
+        if b["positions"]:
+            results[name]="blocked: open positions require review"
+            continue
+        sample(b,now)
+        if b["cash"]<=40_000_000 or b["verified_dd"]>=.20:
+            results[name]="blocked: verified risk limit"
+            continue
+        b["halted"]=False
+        b["enabled"]=True
+        results[name]="resumed with existing balance and historical drawdown"
+    state[key]=dict(at=now,results=results)
+    LOG.info("One-time paper strategy resume: %s",results)
+    return state[key]
+
 async def start_http(app):
-    save(load())
+    state=load()
+    resume_requested_books(state,time.time())
+    save(state)
     async def health(_): return web.json_response({"status":"ok","mode":"paper"})
     async def data(request):
         token=os.getenv("TRADING_DASHBOARD_TOKEN","")
