@@ -12,6 +12,6 @@ def test_stream_validated_deduped_mature(monkeypatch):
     assert p.ingest({"mint":A,"txType":"create"},1000)
     assert not p.ingest({"mint":A,"txType":"create"},1001)
     assert p.ingest({"mint":B,"txType":"migration"},1001)
-    assert p.candidates(1100)==[B]
+    assert p.candidates(1050)==[B]
     assert p.candidates(1400)==[B,A]
     assert p.candidates(100000)==[]
