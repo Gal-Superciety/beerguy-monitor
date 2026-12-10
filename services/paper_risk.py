@@ -5,19 +5,44 @@ import aiohttp
 LOG=logging.getLogger(__name__)
 
 SPL = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+TOKEN2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+ALLOWED_EXTENSIONS = {"metadataPointer", "tokenMetadata"}
 MAX_SINGLE_SHARE = 0.30
 MAX_TOP10_SHARE = 0.75
 
+def mint_check(account):
+    if not isinstance(account,dict):
+        return False,"missing mint account"
+    owner=account.get("owner")
+    if owner not in (SPL,TOKEN2022):
+        return False,"unsupported token program"
+    try:
+        parsed=account["data"]["parsed"]
+        info=parsed["info"]
+        if parsed["type"]!="mint" or info["isInitialized"] is not True:
+            return False,"invalid mint"
+        if info["mintAuthority"] is not None or info["freezeAuthority"] is not None:
+            return False,"active mint/freeze authority"
+        if owner==TOKEN2022:
+            extensions=info.get("extensions")
+            if not isinstance(extensions,list):
+                return False,"Token-2022 extensions missing"
+            names=set()
+            for item in extensions:
+                if not isinstance(item,dict) or item.get("extension") not in ALLOWED_EXTENSIONS:
+                    return False,"Token-2022 unsupported extension"
+                name=item["extension"]
+                if name in names: return False,"duplicate extension"
+                names.add(name)
+        return True,"mint checks passed"
+    except (KeyError,TypeError,ValueError):
+        return False,"missing or invalid mint data"
+
 def assess(account, largest):
     try:
-        if account["owner"] != SPL:
-            return False, "unsupported token program"
-        parsed = account["data"]["parsed"]
-        info = parsed["info"]
-        if parsed["type"] != "mint" or info["isInitialized"] is not True:
-            return False, "invalid mint"
-        if info["mintAuthority"] is not None or info["freezeAuthority"] is not None:
-            return False, "active mint/freeze authority"
+        ok,reason=mint_check(account)
+        if not ok: return False,reason
+        info=account["data"]["parsed"]["info"]
         supply = int(info["supply"])
         amounts = sorted((int(row["amount"]) for row in largest), reverse=True)
         if supply <= 0 or not amounts or min(amounts) < 0 or sum(amounts) > supply:
@@ -94,11 +119,8 @@ async def screen(session,mint):
     try:
         account=await rpc(session,"getAccountInfo",[mint,{"encoding":"jsonParsed","commitment":"confirmed"}])
         # Do not spend holder requests on unsupported programs or active authorities.
-        if not isinstance(account,dict) or account.get("owner")!=SPL:
-            return False,"unsupported token program or missing account"
-        info=account["data"]["parsed"]["info"]
-        if info["mintAuthority"] is not None or info["freezeAuthority"] is not None:
-            return False,"active mint/freeze authority"
+        ok,reason=mint_check(account)
+        if not ok: return False,reason
         largest,method=await largest_for(session,mint,account)
         return assess(account,largest)
     except Exception as exc:
