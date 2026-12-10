@@ -11,7 +11,7 @@ from aiohttp import web
 from telegram.ext import CommandHandler
 from config import DATA_DIR, settings
 from services.paper_trading import collect, authorized, num, liq, price, MINT
-from services.paper_risk import screen, rpc_probe
+from services.paper_risk import screen, rpc_probe, creator_balance
 from services import pump_feed
 
 LOG = logging.getLogger(__name__)
@@ -24,6 +24,8 @@ URL = "https://api.jup.ag/swap/v2/order"
 START = 50_000_000
 RESERVE = 50_000
 MAX_POS = 3
+MAX_QUOTE_AGE = 30
+
 
 @dataclass(frozen=True)
 class Strategy:
@@ -161,6 +163,22 @@ def anti_dump_rejection(p,previous,now):
     if current["share"]<old["share"]-.05: return "buy_pressure_fading"
     return None
 
+def market_warnings(obs,series,p):
+    flags=[]
+    if series:
+        old=series[-1]
+        if old["liquidity"]>0 and obs["liquidity"]<old["liquidity"]*.85:
+            flags.append("reported_liquidity_drop")
+        if old["price"]>0 and obs["price"]<old["price"]*.90:
+            flags.append("rapid_price_drop")
+        older=next((x for x in series if obs["at"]-x["at"]>=240),None)
+        if older and older["price"]>0 and obs["price"]<older["price"]*.9:
+            flags.append("multi_minute_decline")
+    tx=(p.get("txns") or {}).get("m5") or {}
+    if num(tx.get("sells"))>=10 and obs["share"]<.4:
+        flags.append("sell_count_pressure")
+    return flags
+
 def strategy_rejection(name,p,cfg,now,previous):
     reason=rejection(p,cfg,now)
     if not reason and name=="Anti-Dump":
@@ -219,8 +237,16 @@ async def quote(session,source,dest,amount,required_venue=None,with_venue=False)
         LOG.warning("Jupiter quote transport failed: %s", type(exc).__name__)
     return None
 
+def unknown_positions(b,now):
+    return sum(p.get("value") is None or now-p.get("quoted",0)>MAX_QUOTE_AGE for p in b["positions"].values())
+
 def equity(b):
-    return b["cash"]+sum(p["value"] or 0 for p in b["positions"].values())
+    # Last observed equity, never a fictional zero price.
+    if any(p.get("value") is None for p in b["positions"].values()): return None
+    return b["cash"]+sum(p["value"] for p in b["positions"].values())
+
+def all_fresh(state,now):
+    return not any(unknown_positions(b,now) for b in state["books"].values())
 
 def enter(b,cfg,mint,symbol,qty,exit_value,now):
     if (not b["enabled"] or b["halted"] or mint in b["seen"] or
@@ -234,12 +260,15 @@ def enter(b,cfg,mint,symbol,qty,exit_value,now):
 
 def mark(b,cfg,mint,out,now):
     p=b["positions"][mint]
+    p["last_attempt"]=now
     if out is None:
+        if p.get("value") is not None: p["last_known_value"]=p["value"]
         p["value"]=None
+        p["quote_failures"]=p.get("quote_failures",0)+1
         return None
     value=max(0,out-RESERVE)
     peak=max(p.get("peak_value",p["cost"]),value)
-    p.update(value=value,quoted=now,peak_value=peak)
+    p.update(value=value,quoted=now,peak_value=peak,last_known_value=value,quote_failures=0)
     ratio=value/p["cost"]-1
     trailing=peak>=p["cost"]*(1+cfg.trailing) and value<=peak*(1-cfg.trailing)
     reason=("stop" if ratio<=cfg.stop else "target" if ratio>=cfg.target
@@ -254,10 +283,16 @@ def mark(b,cfg,mint,out,now):
     return trade
 
 def sample(b,now):
+    # Preserve old drawdown/halts for audit, but do not update confirmed
+    # drawdown or chart from unavailable or stale quotes.
+    b.setdefault("legacy_dd",b["dd"])
+    b.setdefault("verified_dd",0.0)
+    if unknown_positions(b,now): return
     value=equity(b)
     b["peak"]=max(b["peak"],value)
-    b["dd"]=max(b["dd"],1-value/b["peak"])
-    if value<=40_000_000 or b["dd"]>=.20:
+    b["verified_dd"]=max(b["verified_dd"],1-value/b["peak"])
+    b["dd"]=max(b["dd"],b["verified_dd"])
+    if value<=40_000_000 or b["verified_dd"]>=.20:
         b["halted"]=True
         b["enabled"]=False
     if not b["curve"] or now-b["curve"][-1][0]>=300:
@@ -273,24 +308,26 @@ def snapshot(state,now=None):
         gains=sum(x for x in pnls if x>0)
         losses=-sum(x for x in pnls if x<0)
         pf=gains/losses if losses else None
-        unknown=sum(p["value"] is None or now-p["quoted"]>180 for p in b["positions"].values())
-        value=b["cash"]+sum(p["value"] or 0 for p in b["positions"].values() if now-p["quoted"]<=180)
+        unknown=unknown_positions(b,now)
+        value=None if unknown else equity(b)
+        known_floor=b["cash"]+sum(p["value"] for p in b["positions"].values()
+                                 if p.get("value") is not None and now-p.get("quoted",0)<=MAX_QUOTE_AGE)
         began=b.get("started",state["started"])
         valid=bool(began and now-began>=30*86400
-                   and len(pnls)>=300 and gains-losses>0 and value>START
+                   and len(pnls)>=300 and gains-losses>0 and value is not None and value>START
                    and pf is not None and pf>=1.5 and b["dd"]<.15 and not unknown
                    and not b["halted"] and state["last_scan"] and now-state["last_scan"]<180)
-        rows.append(dict(name=name,started=began,cash=b["cash"]/1e6,equity=value/1e6,
-                         realized=sum(pnls)/1e6,returnPct=(value/START-1)*100,
+        rows.append(dict(name=name,started=began,cash=b["cash"]/1e6,equity=None if value is None else value/1e6,knownFloor=known_floor/1e6,
+                         realized=sum(pnls)/1e6,returnPct=None if value is None else (value/START-1)*100,
                          closed=len(pnls),wins=sum(x>0 for x in pnls),
                          winRate=100*sum(x>0 for x in pnls)/len(pnls) if pnls else None,
-                         profitFactor=pf,drawdown=b["dd"]*100,open=len(b["positions"]),
+                         profitFactor=pf,drawdown=b["dd"]*100,verifiedDrawdown=b.get("verified_dd",0)*100,legacyDrawdown=b.get("legacy_dd",b["dd"])*100,open=len(b["positions"]),
                          unknown=unknown,enabled=b["enabled"],halted=b["halted"],qualified=valid,
                          order=cfg.order/1e6,target=cfg.target*100,stop=cfg.stop*100,
                          liquidity=cfg.liquidity,minAge=cfg.min_age,trailing=cfg.trailing*100,minScore=cfg.min_score,curve=b["curve"][-288:],
                          recent=[dict(symbol=t["symbol"],pnl=t["pnl"]/1e6,reason=t["reason"],closed=t["closed"],venue=t.get("venue","legacy"),exitVenue=t.get("exit_venue","legacy"))
                                  for t in b["trades"][-10:]][::-1]))
-    rows.sort(key=lambda r:r["returnPct"],reverse=True)
+    rows.sort(key=lambda r:r["returnPct"] if r["returnPct"] is not None else -float("inf"),reverse=True)
     return dict(mode="paper",experiment="memecoin-v2",started=state["started"],lastScan=state["last_scan"],
                 scans=state["scans"],errors=state["errors"],strategies=rows,
                 diagnostics=state.get("diagnostics",{}),
@@ -305,7 +342,9 @@ async def scan(state,session):
     events=[]
     for name,b in state["books"].items():
         cfg=STRATEGIES[name]
-        for mint,p in list(b["positions"].items()):
+        for mint,p in sorted(list(b["positions"].items()),key=lambda item:item[1].get("last_attempt",0)):
+            gap=max(0,time.time()-p.get("quoted",0))
+            previous_failures=p.get("quote_failures",0)
             # Existing legacy positions can still close; Pump positions must
             # exit via Pump.fun or PumpSwap (migration may change the venue).
             if p.get("venue"):
@@ -315,16 +354,39 @@ async def scan(state,session):
             else:
                 out=await quote(session,mint,USDC,p["qty"])
             t=mark(b,cfg,mint,out,time.time())
+            LOG.info("Paper exit quote: %s %s gap=%.1fs available=%s",name,mint,gap,out is not None)
+            if out is None and previous_failures==0:
+                events.append(f"{name} QUOTE UNAVAILABLE {p['symbol']} | new entries blocked | PAPER")
+            if out is not None and previous_failures:
+                events.append(f"{name} QUOTE RESTORED {p['symbol']} | prior gap {gap:.0f}s | PAPER")
             if t: events.append(f"{name} SELL {t['symbol']} {t['pnl']/1e6:+.2f} USDC ({t['pnl']/t['cost']:+.2%}) | {t['reason']} | PAPER\nhttps://dexscreener.com/solana/{mint}")
         sample(b,time.time())
     if time.time()-state["last_scan"]<60 or not any(b["enabled"] for b in state["books"].values()):
         return events
-    mints,pairs=await collect(session,{"positions":union})
+    # Save exits even if discovery fails, and never search when valuation is unknown.
+    if not all_fresh(state,time.time()): return events
+    try:
+        mints,pairs=await asyncio.wait_for(collect(session,{"positions":union}),timeout=10)
+    except Exception as exc:
+        state["errors"]+=1
+        LOG.warning("Discovery deferred: %s",type(exc).__name__)
+        return events
     pump_pairs=sum(pump_venue(p.get("dexId")) is not None for p in pairs)
     risk_pass=entry_quotes=exit_quotes=0
     rejected={name:{} for name in STRATEGIES}
     previous=state.get("observations",{})
     observed_at=time.time()
+    history=state.get("market_history",{})
+    market_flags={}
+    for p in pairs:
+        key=observation_key(p)
+        if not key or not pump_venue(p.get("dexId")) or price(p)<=0: continue
+        obs=observation(p,observed_at)
+        series=[x for x in history.get(key,[]) if observed_at-x["at"]<=900][-14:]
+        flags=market_warnings(obs,series,p)
+        if flags: market_flags[key]=flags
+        history[key]=series+[obs]
+    state["market_history"]={k:v for k,v in history.items() if v and observed_at-v[-1]["at"]<=900}
     state["observations"]={observation_key(p):observation(p,observed_at) for p in pairs
                            if pump_venue(p.get("dexId")) and observation_key(p) and price(p)>0}
     for p in pairs:
@@ -336,7 +398,7 @@ async def scan(state,session):
     deadline=time.monotonic()+15
     checked=set()
     for p in sorted(pairs,key=lambda p:max((token_score(p,cfg) for cfg in STRATEGIES.values() if not strategy_rejection(next(n for n,v in STRATEGIES.items() if v is cfg),p,cfg,observed_at,previous)),default=-1),reverse=True):
-        if time.monotonic()>deadline: break
+        if time.monotonic()>deadline or not all_fresh(state,time.time()): break
         mint=(p.get("baseToken") or {}).get("address","")
         if mint in checked: continue
         candidates=[(n,b,STRATEGIES[n]) for n,b in state["books"].items()
@@ -345,6 +407,11 @@ async def scan(state,session):
                     and all(x["value"] is not None and time.time()-x["quoted"]<=180 for x in b["positions"].values())
                     and not strategy_rejection(n,p,STRATEGIES[n],observed_at,previous)]
         if not candidates: continue
+        flags=market_flags.get(observation_key(p),[])
+        if flags:
+            for n,_,_ in candidates:
+                for flag in flags: rejected[n][flag]=rejected[n].get(flag,0)+1
+            continue
         if len(checked)>=5: break
         checked.add(mint)
         ok,reason=await screen(session,mint)
@@ -352,7 +419,20 @@ async def scan(state,session):
             LOG.info("Paper risk reject: %s",reason)
             continue
         risk_pass+=1
+        creator=pump_feed.creators.get(mint)
+        if creator and time.monotonic()<deadline and all_fresh(state,time.time()):
+            try:
+                balance=await asyncio.wait_for(creator_balance(session,mint,creator),timeout=4)
+                old=state.get("creator_observations",{}).get(mint)
+                state.setdefault("creator_observations",{})[mint]={"at":time.time(),"balance":balance}
+                if old and balance<old["balance"]:
+                    for n,_,_ in candidates:
+                        rejected[n]["creator_balance_decrease"]=rejected[n].get("creator_balance_decrease",0)+1
+                    continue
+            except Exception:
+                LOG.info("Creator balance unavailable")
         for n,b,cfg in candidates:
+            if time.monotonic()>deadline or not all_fresh(state,time.time()): break
             venue=pump_venue(p.get("dexId"))
             qty=await quote(session,USDC,mint,cfg.order-RESERVE,required_venue=venue)
             if not qty:
@@ -364,6 +444,7 @@ async def scan(state,session):
                 rejected[n]["sell_quote"]=rejected[n].get("sell_quote",0)+1
                 continue
             exit_quotes+=1
+            if not all_fresh(state,time.time()): break
             exit_value=max(0,exit_quote-RESERVE)
             if not roundtrip_ok(n,cfg,exit_value):
                 rejected[n]["roundtrip_cost"]=rejected[n].get("roundtrip_cost",0)+1
@@ -373,9 +454,10 @@ async def scan(state,session):
                 b["positions"][mint]["score"]=token_score(p,cfg)
                 events.append(f"{n} {venue} BUY {p['baseToken'].get('symbol','?')} {cfg.order/1e6:.2f} USDC | score {token_score(p,cfg)} | roundtrip {(exit_value/cfg.order-1):+.2%} | PAPER\nhttps://dexscreener.com/solana/{mint}")
             sample(b,time.time())
+    state["creator_observations"]={k:v for k,v in state.get("creator_observations",{}).items() if time.time()-v["at"]<=86400}
     state["last_scan"]=time.time()
     state["scans"]+=1
-    state["diagnostics"]=dict(mints=len(mints),pairs=len(pairs),pump_pairs=pump_pairs,risk_checked=len(checked),risk_pass=risk_pass,entry_quotes=entry_quotes,exit_quotes=exit_quotes,events=len(events),rejected=rejected)
+    state["diagnostics"]=dict(mints=len(mints),pairs=len(pairs),pump_pairs=pump_pairs,risk_checked=len(checked),risk_pass=risk_pass,entry_quotes=entry_quotes,exit_quotes=exit_quotes,events=len(events),rejected=rejected,market_warnings=sum(len(v) for v in market_flags.values()),creator_observed=len(state.get("creator_observations",{})))
     LOG.info("Paper scan #%s: %s",state["scans"],state["diagnostics"])
     return events
 
@@ -383,12 +465,14 @@ def text_report(s):
     lines=["BeerGuy Strategy Lab | PAPER ONLY | memecoin-v2","Market: Pump.fun + PumpSwap"]
     for r in s["strategies"]:
         mode="HALTED" if r["halted"] else "ACTIVE" if r["enabled"] else "PAUSED"
-        lines.append(f"{r['name']} [{mode}]: {r['equity']:.2f} USDC | {r['returnPct']:+.2f}% | closed {r['closed']} | DD {r['drawdown']:.2f}% | unknown {r['unknown']}")
+        valuation="VALUATION UNKNOWN" if r["equity"] is None else f"{r['equity']:.2f} USDC | {r['returnPct']:+.2f}%"
+        lines.append(f"{r['name']} [{mode}]: {valuation} | closed {r['closed']} | DD verified {r['verifiedDrawdown']:.2f}% | historical {r['drawdown']:.2f}% | unknown {r['unknown']}")
     lines.append(f"Successful scans: {s['scans']} | Errors: {s['errors']}")
     d=s.get("diagnostics",{})
     if d: lines.append(f"Last scan: {d['mints']} mints | {d['pairs']} pairs | Pump pairs {d.get('pump_pairs','n/a')} | risk pass {d['risk_pass']}/{d['risk_checked']} | entry quotes {d['entry_quotes']} | exit quotes {d['exit_quotes']}")
     for name,reasons in d.get("rejected",{}).items():
         lines.append(name+" filters: "+", ".join(f"{k}={v}" for k,v in sorted(reasons.items(),key=lambda x:-x[1])[:4]))
+    if d: lines.append(f"Market warnings: {d.get('market_warnings',0)} | creator balances observed: {d.get('creator_observed',0)}")
     stream=s.get("pumpStream",{})
     lines.append(f"Pump stream: {'CONNECTED' if stream.get('connected') else 'OFFLINE'} | events {stream.get('received',0)}")
     lines.append("Qualified candidate: "+(s["candidate"] or "none yet"))
@@ -440,7 +524,7 @@ def register_lab(app):
                     save(state)
                 msg=text_report(snapshot(state))
                 if name=="/positions":
-                    msg="\n".join(f"{n} {p['symbol']} | "+("unavailable" if p["value"] is None else f"{p['value']/1e6:.2f} USDC") for n,b in state["books"].items() for p in b["positions"].values()) or "No open positions."
+                    msg="\n".join(f"{n} {p['symbol']} | "+("unavailable / stale" if p["value"] is None or time.time()-p.get("quoted",0)>MAX_QUOTE_AGE else f"{p['value']/1e6:.2f} USDC") for n,b in state["books"].items() for p in b["positions"].values()) or "No open positions."
                 if name=="/history":
                     msg="\n".join(f"{n} {t['symbol']} {t['pnl']/1e6:+.2f} USDC {t['reason']}" for n,b in state["books"].items() for t in b["trades"][-10:]) or "No closed trades."
         await update.effective_message.reply_text(msg[:3900])

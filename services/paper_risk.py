@@ -141,3 +141,22 @@ async def rpc_probe(session,mint=None):
             return "FAIL (mint info PASS; holders "+safe_error(exc)+")"
     except Exception as exc:
         return "FAIL (mint info "+safe_error(exc)+")"
+
+
+async def creator_balance(session,mint,owner):
+    """Observed creator-event wallet balance; decrease is not proof of a sale."""
+    rows=await rpc(session,"getTokenAccountsByOwner",
+                   [owner,{"mint":mint},{"encoding":"jsonParsed","commitment":"confirmed"}])
+    if not isinstance(rows,list): raise ValueError("Invalid owner accounts")
+    total=0
+    addresses=set()
+    for row in rows:
+        address=row["pubkey"]
+        if address in addresses: raise ValueError("Duplicate token account")
+        addresses.add(address)
+        info=row["account"]["data"]["parsed"]["info"]
+        if info["owner"]!=owner or info["mint"]!=mint: raise ValueError("Invalid owner or mint")
+        amount=int(info["tokenAmount"]["amount"])
+        if amount<0: raise ValueError("Invalid balance")
+        total+=amount
+    return total
