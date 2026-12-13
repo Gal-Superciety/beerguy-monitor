@@ -41,13 +41,17 @@ class Strategy:
     min_sells: int
     min_volume: int
     min_score: int
+    grace: int = 0
+    emergency: float = -1.0
+    legacy_stop: float = -.08
+    trail_activation: float = 0.0
 
 STRATEGIES = {
-    "Prudent": Strategy(2_000_000,.15,-.08,20_000,900,.05,12,5,750,65),
+    "Prudent": Strategy(2_000_000,.15,-.12,20_000,900,.05,12,5,750,65,300,-.20,-.08,.10),
     "Balanced": Strategy(5_000_000,.30,-.12,10_000,300,.10,8,3,400,55),
     "Aggressive": Strategy(10_000_000,.60,-.20,5_000,60,.15,5,2,200,45),
-    "Anti-Dump": Strategy(5_000_000,.20,-.08,20_000,600,.05,12,5,750,65),
-    "Fast Momentum": Strategy(5_000_000,.20,-.08,10_000,60,.05,8,3,400,55),
+    "Anti-Dump": Strategy(5_000_000,.20,-.15,20_000,600,.05,12,5,750,65,600,-.25,-.08,.12),
+    "Fast Momentum": Strategy(5_000_000,.20,-.15,10_000,60,.05,8,3,400,55,300,-.25,-.08,.10),
 }
 
 def new_book():
@@ -188,14 +192,29 @@ def market_warnings(obs,series,p):
         flags.append("sell_count_pressure")
     return flags
 
+def prudent_confirmation(p,previous,now):
+    old=previous.get(observation_key(p))
+    cur=observation(p,now)
+    if not old or not 45<=now-old["at"]<=180 or old["price"]<=0 or old["liquidity"]<=0:
+        return "await_prudent_confirmation"
+    if not 0<=cur["price"]/old["price"]-1<=.04:
+        return "prudent_price_confirmation"
+    if cur["liquidity"]<old["liquidity"]*.95 or cur["share"]<.55 or cur["share"]<old["share"]-.05:
+        return "prudent_flow_confirmation"
+    if num((p.get("priceChange") or {}).get("m5"))>15:
+        return "prudent_overheated"
+    return None
+
 def strategy_rejection(name,p,cfg,now,previous):
     reason=rejection(p,cfg,now)
+    if not reason and name=="Prudent":
+        return prudent_confirmation(p,previous,now)
     if not reason and name=="Anti-Dump":
         return anti_dump_rejection(p,previous,now)
     return reason
 
 def roundtrip_ok(name,cfg,exit_value):
-    limit=.04 if name in ("Anti-Dump","Fast Momentum") else -cfg.stop
+    limit=.04 if name in ("Anti-Dump","Fast Momentum") else .08 if name=="Prudent" else -cfg.stop
     return exit_value/cfg.order-1>-limit
 
 def eligible(p,cfg,now):
@@ -287,6 +306,10 @@ def enter(b,cfg,mint,symbol,qty,exit_value,now):
     b["cash"]-=cfg.order
     b["positions"][mint]=dict(symbol=str(symbol)[:20],qty=qty,cost=cfg.order,entry_exit_value=exit_value,
                               value=exit_value,entered=now,quoted=now,peak_value=max(cfg.order,exit_value))
+    if cfg.grace:
+        b.setdefault("adaptive_started",now)
+        b["positions"][mint]["policy"]=dict(version="adaptive-v3",grace=cfg.grace,stop=cfg.stop,
+            emergency=cfg.emergency,legacy_stop=cfg.legacy_stop,trail_activation=cfg.trail_activation)
     b["seen"].append(mint)
     return True
 
@@ -301,14 +324,27 @@ def mark(b,cfg,mint,out,now):
     value=max(0,out-RESERVE)
     peak=max(p.get("peak_value",p["cost"]),value)
     p.update(value=value,quoted=now,peak_value=peak,last_known_value=value,quote_failures=0)
-    ratio=value/p["cost"]-1
-    trailing=peak>=p["cost"]*(1+cfg.trailing) and value<=peak*(1-cfg.trailing)
-    reason=("stop" if ratio<=cfg.stop else "target" if ratio>=cfg.target
-            else "trailing" if trailing else "timeout" if now-p["entered"]>=3600 else None)
+    ratio=round(value/p["cost"]-1,10)
+    age=now-p["entered"]
+    policy=p.get("policy",{})
+    legacy_stop=policy.get("legacy_stop",cfg.legacy_stop if cfg.grace else cfg.stop)
+    legacy_trailing=peak>=p["cost"]*(1+cfg.trailing) and value<=peak*(1-cfg.trailing)
+    baseline=("stop" if ratio<=legacy_stop else "target" if ratio>=cfg.target
+              else "trailing" if legacy_trailing else "timeout" if age>=3600 else None)
+    if policy.get("version")=="adaptive-v3":
+        if baseline and "baseline_exit" not in p:
+            p["baseline_exit"]=dict(at=now,value=value,reason=baseline)
+        trailing=peak>=p["cost"]*(1+policy["trail_activation"]) and value<=peak*(1-cfg.trailing)
+        reason=("emergency_stop" if ratio<=policy["emergency"] else "target" if ratio>=cfg.target
+                else "trailing" if trailing else "stop" if age>=policy["grace"] and ratio<=policy["stop"]
+                else "timeout" if age>=3600 else None)
+    else:
+        reason=baseline
     if not reason: return None
     trade=dict(mint=mint,symbol=p["symbol"],pnl=value-p["cost"],
                cost=p["cost"],proceeds=value,closed=now,reason=reason,
                entered=p.get("entered"),entry_exit_value=p.get("entry_exit_value"),
+               policy=policy.get("version","legacy"),baseline_exit=p.get("baseline_exit"),qty=p["qty"],
                max_quote_gap=p.get("max_quote_gap",0),missing_quotes=p.get("missing_quotes",0),
                venue=p.get("venue","legacy"),exit_venue=p.get("exit_venue","legacy"))
     b["cash"]+=value
@@ -347,12 +383,21 @@ def snapshot(state,now=None):
         known_floor=b["cash"]+sum(p["value"] for p in b["positions"].values()
                                  if p.get("value") is not None and now-p.get("quoted",0)<=MAX_QUOTE_AGE)
         began=b.get("started",state["started"])
-        valid=bool(began and now-began>=30*86400
+        phase=[t for t in b["trades"] if t.get("policy")=="adaptive-v3"]
+        phase_pnl=sum(t["pnl"] for t in phase)
+        phase_gains=sum(t["pnl"] for t in phase if t["pnl"]>0)
+        phase_losses=-sum(t["pnl"] for t in phase if t["pnl"]<0)
+        phase_ok=(not cfg.grace or (len(phase)>=300 and b.get("adaptive_started",0)>0
+                  and now-b["adaptive_started"]>=30*86400 and phase_pnl>0
+                  and phase_losses>0 and phase_gains/phase_losses>=1.5))
+        valid=bool(phase_ok and began and now-began>=30*86400
                    and len(pnls)>=300 and gains-losses>0 and value is not None and value>START
                    and pf is not None and pf>=1.5 and b["dd"]<.15 and not unknown
                    and not b["halted"] and state["last_scan"] and now-state["last_scan"]<180)
         rows.append(dict(name=name,started=began,cash=b["cash"]/1e6,equity=None if value is None else value/1e6,knownFloor=known_floor/1e6,
                          realized=sum(pnls)/1e6,returnPct=None if value is None else (value/START-1)*100,
+                         policy="adaptive-v3" if cfg.grace else "legacy",graceSec=cfg.grace,emergencyStop=cfg.emergency*100 if cfg.grace else None,
+                         phaseClosed=len(phase),phaseRealized=phase_pnl/1e6,
                          closed=len(pnls),wins=sum(x>0 for x in pnls),
                          winRate=100*sum(x>0 for x in pnls)/len(pnls) if pnls else None,
                          profitFactor=pf,drawdown=b["dd"]*100,verifiedDrawdown=b.get("verified_dd",0)*100,legacyDrawdown=b.get("legacy_dd",b["dd"])*100,open=len(b["positions"]),
@@ -370,6 +415,37 @@ def snapshot(state,now=None):
                 marketScope="Pump.fun and PumpSwap; SOL/USDC bridge allowed",
                 criteria=dict(days=30,closed=300,profitFactor=1.5,maxDrawdown=15),
                 quoteSource="Jupiter V2 quote-only; 1% slippage threshold + 0.05 USDC reserve per side")
+
+RECOVERY_MINUTES=(5,10,15,30,60)
+RECOVERY_WINDOW=90
+
+async def recovery_probe(state,session,now):
+    if any(b["positions"] for b in state["books"].values()): return
+    due=[]
+    for b in state["books"].values():
+        for t in b["trades"]:
+            if t.get("policy")!="adaptive-v3" or t["pnl"]>=0 or not t.get("qty"): continue
+            samples=t.setdefault("recovery",{})
+            for minute in RECOVERY_MINUTES:
+                key=str(minute)
+                if key in samples: continue
+                age=now-t["closed"]-minute*60
+                if age>RECOVERY_WINDOW:
+                    samples[key]=dict(status="missed")
+                elif age>=0:
+                    due.append((t["closed"]+minute*60,t,key))
+    if not due: return
+    _,t,key=min(due,key=lambda x:x[0])
+    try:
+        quoted=await asyncio.wait_for(quote(session,t["mint"],USDC,t["qty"],with_venue=True),timeout=3)
+    except asyncio.TimeoutError:
+        quoted=None
+    at=time.time()
+    if quoted:
+        value=max(0,quoted[0]-RESERVE)
+        t["recovery"][key]=dict(status="observed",at=at,value=value,pnl=value-t["cost"])
+    else:
+        t["recovery"][key]=dict(status="unavailable",at=at)
 
 async def scan(state,session):
     events=[]
@@ -410,6 +486,7 @@ async def scan(state,session):
     # Exit-only cycles persist before discovery; no entry work when quotes are stale.
     if pending: save(state)
     if time.time()-state["last_scan"]<60 or not any(b["enabled"] for b in state["books"].values()):
+        if not union: await recovery_probe(state,session,time.time())
         return events
     # Give open positions first claim on the quote budget.
     # Defer expensive discovery when the oldest quote is already over 10s.
@@ -645,6 +722,8 @@ def text_report(s):
         mode="HALTED" if r["halted"] else "ACTIVE" if r["enabled"] else "PAUSED"
         valuation="VALUATION UNKNOWN" if r["equity"] is None else f"{r['equity']:.2f} USDC | {r['returnPct']:+.2f}%"
         lines.append(f"{r['name']} [{mode}]: {valuation} | closed {r['closed']} | DD verified {r['verifiedDrawdown']:.2f}% | historical {r['drawdown']:.2f}% | unknown {r['unknown']}")
+        if r.get("policy")=="adaptive-v3":
+            lines.append(f"  Adaptive: {r['graceSec']//60}min grace | stop {r['stop']:.0f}% | emergency {r['emergencyStop']:.0f}% | new trades {r['phaseClosed']} | P/L {r['phaseRealized']:+.2f}")
     lines.append(f"Successful scans: {s['scans']} | Errors: {s['errors']}")
     d=s.get("diagnostics",{})
     if d: lines.append(f"Last scan: {d['mints']} mints | {d['pairs']} pairs | Pump pairs {d.get('pump_pairs','n/a')} | risk pass {d['risk_pass']}/{d['risk_checked']} | entry quotes {d['entry_quotes']} | exit quotes {d['exit_quotes']}")
@@ -685,9 +764,21 @@ def trade_analysis(state):
         lines.append(f"{name}: {len(trades)} closed | {wins} wins | P/L {pnl/1e6:+.2f} USDC")
         lines.append("Exits: "+", ".join(f"{k}={v}" for k,v in reasons.items()))
         lines.append(f"Measured entry drag {initial_drag/1e6:.3f} | subsequent net quote move {later_move/1e6:+.3f} USDC ({len(measured)}/{len(trades)} trades)")
+        phase=[t for t in trades if t.get("policy")=="adaptive-v3"]
+        paired=[t for t in phase if t.get("baseline_exit")]
+        if phase:
+            delta=sum(t["proceeds"]-t["baseline_exit"]["value"] for t in paired)
+            better=sum(t["proceeds"]>t["baseline_exit"]["value"] for t in paired)
+            worse=sum(t["proceeds"]<t["baseline_exit"]["value"] for t in paired)
+            lines.append(f"Adaptive: {len(phase)} closed | P/L {sum(t['pnl'] for t in phase)/1e6:+.2f} | paired {len(paired)} | better {better} worse {worse} | delta {delta/1e6:+.3f} USDC")
+            for minute in RECOVERY_MINUTES:
+                rows=[t.get("recovery",{}).get(str(minute),{}) for t in phase if t["pnl"]<0]
+                observed=[r for r in rows if r.get("status")=="observed"]
+                if rows:
+                    lines.append(f"  +{minute}m: {sum(r['pnl']>0 for r in observed)}/{len(observed)} observed profitable | unavailable/missed {sum(r.get('status') in ('unavailable','missed') for r in rows)}")
         for t in trades[-3:]:
             lines.append(f"  {t['symbol']} {t['pnl']/1e6:+.2f} | {t['reason']} | gap {t.get('max_quote_gap','n/a')}s")
-    lines.append("Entry drag includes modeled costs and quote movement; not exact on-chain fees. Legacy trades lack attribution.")
+    lines.append("Paired exits compare observed quotes on identical entries; missing future quotes are not wins. Recovery is best effort, never affects balance. Entry drag is not exact on-chain fees.")
     return "\n".join(lines)
 
 def register_lab(app):
