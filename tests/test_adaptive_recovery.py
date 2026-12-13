@@ -43,7 +43,7 @@ def test_missing_quote_never_fake_exit():
 def test_prudent_entry_cost_limit():
     cfg=lab.STRATEGIES["Prudent"]
     assert lab.roundtrip_ok("Prudent",cfg,1890000)
-    assert not lab.roundtrip_ok("Prudent",cfg,1850000)
+    assert not lab.roundtrip_ok("Prudent",cfg,1830000)
 
 @pytest.mark.asyncio
 async def test_recovery_probe_does_not_change_cash(monkeypatch):
@@ -68,3 +68,19 @@ async def test_recovery_never_competes_with_open_position(monkeypatch):
     async def quote(*args,**kwargs): pytest.fail("open position has priority")
     monkeypatch.setattr(lab,"quote",quote)
     await lab.recovery_probe(s,None,410)
+
+def test_prudent_confirmation_rejects_spike():
+    now=1800000000
+    pair=dict(pairAddress="pool",priceUsd="1.02",liquidity={"usd":25000},
+        txns={"m5":{"buys":30,"sells":10}},priceChange={"m5":8})
+    old={"pool":dict(at=now-60,price=1,liquidity=25000,share=.75)}
+    assert lab.prudent_confirmation(pair,old,now) is None
+    assert lab.prudent_confirmation(dict(pair,priceUsd="1.2"),old,now)=="prudent_price_confirmation"
+    assert lab.prudent_confirmation(pair,{},now)=="await_prudent_confirmation"
+
+def test_wait_can_worsen_result():
+    b,cfg=opened()
+    assert lab.mark(b,cfg,"mint",1770000,160) is None
+    t=lab.mark(b,cfg,"mint",1450000,180)
+    assert t["reason"]=="emergency_stop"
+    assert t["proceeds"]<t["baseline_exit"]["value"]

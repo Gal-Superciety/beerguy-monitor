@@ -214,7 +214,7 @@ def strategy_rejection(name,p,cfg,now,previous):
     return reason
 
 def roundtrip_ok(name,cfg,exit_value):
-    limit=.04 if name in ("Anti-Dump","Fast Momentum") else .06 if name=="Prudent" else -cfg.stop
+    limit=.04 if name in ("Anti-Dump","Fast Momentum") else .08 if name=="Prudent" else -cfg.stop
     return exit_value/cfg.order-1>-limit
 
 def eligible(p,cfg,now):
@@ -324,7 +324,7 @@ def mark(b,cfg,mint,out,now):
     value=max(0,out-RESERVE)
     peak=max(p.get("peak_value",p["cost"]),value)
     p.update(value=value,quoted=now,peak_value=peak,last_known_value=value,quote_failures=0)
-    ratio=value/p["cost"]-1
+    ratio=round(value/p["cost"]-1,10)
     age=now-p["entered"]
     policy=p.get("policy",{})
     legacy_stop=policy.get("legacy_stop",cfg.legacy_stop if cfg.grace else cfg.stop)
