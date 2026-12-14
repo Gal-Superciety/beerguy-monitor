@@ -52,7 +52,31 @@ STRATEGIES = {
     "Aggressive": Strategy(10_000_000,.60,-.20,5_000,60,.15,5,2,200,45),
     "Anti-Dump": Strategy(5_000_000,.20,-.15,20_000,600,.05,12,5,750,65,600,-.25,-.08,.12),
     "Fast Momentum": Strategy(5_000_000,.20,-.15,10_000,60,.05,8,3,400,55,300,-.25,-.08,.10),
+    "Pullback Recovery": Strategy(5_000_000,.20,-.12,18_000,900,.06,8,3,500,55,600,-.22,-.08,.12),
+    "Low Cost Trading": Strategy(5_000_000,.10,-.10,25_000,900,.04,10,3,750,60,600,-.20,-.08,.07),
 }
+NEW_NAMES=("Pullback Recovery","Low Cost Trading")
+ARCHIVE_NAMES=("Prudent","Fast Momentum","Balanced","Aggressive")
+LEGACY_NAMES=set(STRATEGIES)-set(NEW_NAMES)
+
+def activate_entry_quality(state,now):
+    # One-time upgrade, no capital transfers, no wiping losses.
+    if state["schema"]==5: return
+    if state["schema"]!=4: raise ValueError("Unexpected upgrade source")
+    running=any(b["enabled"] and not b["halted"] for b in state["books"].values())
+    for name in ARCHIVE_NAMES:
+        b=state["books"][name]
+        b["archived"]=True
+        b["enabled"]=False
+    for name in NEW_NAMES:
+        b=new_book()
+        b["enabled"]=running
+        b["started"]=now if running else 0
+        state["books"][name]=b
+    state["schema"]=5
+    state["entry_quality_started"]=now
+    LOG.info("Entry quality v4 activated; legacy balances retained, new paper books independent")
+
 
 def new_book():
     return dict(cash=START,enabled=False,halted=False,positions={},
@@ -60,7 +84,7 @@ def new_book():
 
 def fresh():
     return dict(schema=4,started=0,last_scan=0,scans=0,errors=0,
-                observations={},books={name:new_book() for name in STRATEGIES})
+                observations={},books={name:new_book() for name in STRATEGIES if name in LEGACY_NAMES})
 
 def load():
     if not PATH.exists():
@@ -78,7 +102,7 @@ def load():
                     if b["enabled"]: b["started"]=state["started"]
         return state
     state=json.loads(PATH.read_text())
-    if state.get("schema")==2 and set(state.get("books",{}))==set(STRATEGIES)-{"Anti-Dump","Fast Momentum"}:
+    if state.get("schema")==2 and set(state.get("books",{}))==LEGACY_NAMES-{"Anti-Dump","Fast Momentum"}:
         state["schema"]=3
         state["observations"]={}
         for b in state["books"].values(): b.setdefault("started",state["started"])
@@ -86,13 +110,14 @@ def load():
         b["enabled"]=any(x["enabled"] for x in state["books"].values())
         b["started"]=time.time() if b["enabled"] else 0
         state["books"]["Anti-Dump"]=b
-    if state.get("schema")==3 and set(state.get("books",{}))==set(STRATEGIES)-{"Fast Momentum"}:
+    if state.get("schema")==3 and set(state.get("books",{}))==LEGACY_NAMES-{"Fast Momentum"}:
         state["schema"]=4
         b=new_book()
         b["enabled"]=any(x["enabled"] for x in state["books"].values())
         b["started"]=time.time() if b["enabled"] else 0
         state["books"]["Fast Momentum"]=b
-    if state.get("schema")!=4 or set(state.get("books",{}))!=set(STRATEGIES):
+    expected={4:LEGACY_NAMES,5:set(STRATEGIES)}.get(state.get("schema"))
+    if expected is None or set(state.get("books",{}))!=expected:
         raise ValueError("Invalid experiment state")
     return state
 
@@ -205,8 +230,36 @@ def prudent_confirmation(p,previous,now):
         return "prudent_overheated"
     return None
 
-def strategy_rejection(name,p,cfg,now,previous):
+def pullback_confirmation(p,history,now):
+    # Only use observations that occurred before the current decision.
+    series=sorted((x for x in history.get(observation_key(p),[])
+                   if 0<now-x["at"]<=600 and x["price"]>0 and x["liquidity"]>0),
+                  key=lambda x:x["at"])
+    if len(series)<3 or now-series[-1]["at"]>180 or series[-1]["at"]-series[0]["at"]<90:
+        return "await_pullback_history"
+    cur=observation(p,now)
+    # A local trough after a preceding high, then a confirmed rebound.
+    trough=min(range(1,len(series)),key=lambda i:series[i]["price"])
+    low=series[trough]
+    high=max(series[:trough],key=lambda x:x["price"])
+    dip=1-low["price"]/high["price"]
+    rebound=cur["price"]/low["price"]-1
+    if not .05<=dip<=.12: return "pullback_depth"
+    if not .02<=rebound<=.06 or cur["price"]>=high["price"]: return "pullback_rebound"
+    if cur["price"]<series[-1]["price"] or cur["share"]<.60 or cur["share"]<low["share"]:
+        return "pullback_pressure"
+    if min(low["liquidity"],cur["liquidity"])<high["liquidity"]*.95:
+        return "pullback_liquidity"
+    if not 1<=num((p.get("priceChange") or {}).get("m5"))<=15:
+        return "pullback_momentum"
+    return None
+
+def strategy_rejection(name,p,cfg,now,previous,history=None):
     reason=rejection(p,cfg,now)
+    if not reason and name in NEW_NAMES:
+        if pump_venue(p.get("dexId"))!="PumpSwap": return "await_migration"
+        if name=="Pullback Recovery": return pullback_confirmation(p,history or {},now)
+        return prudent_confirmation(p,previous,now)
     if not reason and name=="Prudent":
         return prudent_confirmation(p,previous,now)
     if not reason and name=="Anti-Dump":
@@ -214,7 +267,7 @@ def strategy_rejection(name,p,cfg,now,previous):
     return reason
 
 def roundtrip_ok(name,cfg,exit_value):
-    limit=.04 if name in ("Anti-Dump","Fast Momentum") else .08 if name=="Prudent" else -cfg.stop
+    limit={"Pullback Recovery":.06,"Low Cost Trading":.05,"Anti-Dump":.04,"Fast Momentum":.04,"Prudent":.08}.get(name,-cfg.stop)
     return exit_value/cfg.order-1>-limit
 
 def eligible(p,cfg,now):
@@ -300,7 +353,7 @@ def all_fresh(state,now):
     return not any(unknown_positions(b,now) for b in state["books"].values())
 
 def enter(b,cfg,mint,symbol,qty,exit_value,now):
-    if (not b["enabled"] or b["halted"] or mint in b["seen"] or
+    if (not b["enabled"] or b["halted"] or b.get("archived") or mint in b["seen"] or
             len(b["positions"])>=MAX_POS or b["cash"]<cfg.order or
             not qty or exit_value is None): return False
     b["cash"]-=cfg.order
@@ -390,7 +443,7 @@ def snapshot(state,now=None):
         phase_ok=(not cfg.grace or (len(phase)>=300 and b.get("adaptive_started",0)>0
                   and now-b["adaptive_started"]>=30*86400 and phase_pnl>0
                   and phase_losses>0 and phase_gains/phase_losses>=1.5))
-        valid=bool(phase_ok and began and now-began>=30*86400
+        valid=bool(not b.get("archived") and phase_ok and began and now-began>=30*86400
                    and len(pnls)>=300 and gains-losses>0 and value is not None and value>START
                    and pf is not None and pf>=1.5 and b["dd"]<.15 and not unknown
                    and not b["halted"] and state["last_scan"] and now-state["last_scan"]<180)
@@ -401,16 +454,16 @@ def snapshot(state,now=None):
                          closed=len(pnls),wins=sum(x>0 for x in pnls),
                          winRate=100*sum(x>0 for x in pnls)/len(pnls) if pnls else None,
                          profitFactor=pf,drawdown=b["dd"]*100,verifiedDrawdown=b.get("verified_dd",0)*100,legacyDrawdown=b.get("legacy_dd",b["dd"])*100,open=len(b["positions"]),
-                         unknown=unknown,enabled=b["enabled"],halted=b["halted"],qualified=valid,
+                         unknown=unknown,enabled=b["enabled"],halted=b["halted"],archived=b.get("archived",False),qualified=valid,
                          order=cfg.order/1e6,target=cfg.target*100,stop=cfg.stop*100,
                          liquidity=cfg.liquidity,minAge=cfg.min_age,trailing=cfg.trailing*100,minScore=cfg.min_score,curve=b["curve"][-288:],
                          recent=[dict(symbol=t["symbol"],pnl=t["pnl"]/1e6,reason=t["reason"],closed=t["closed"],venue=t.get("venue","legacy"),exitVenue=t.get("exit_venue","legacy"))
                                  for t in b["trades"][-10:]][::-1]))
     rows.sort(key=lambda r:r["returnPct"] if r["returnPct"] is not None else -float("inf"),reverse=True)
-    return dict(mode="paper",experiment="memecoin-v2",started=state["started"],lastScan=state["last_scan"],
+    return dict(mode="paper",experiment="entry-quality-v4" if state.get("schema")==5 else "memecoin-v2",started=state["started"],lastScan=state["last_scan"],
                 scans=state["scans"],errors=state["errors"],strategies=rows,
                 diagnostics=state.get("diagnostics",{}),
-                pumpStream=dict(pump_feed.status),exitTelemetry=state.get("exit_telemetry",{}),fastTelemetry=state.get("fast_telemetry",{}),quoteDiagnostics=dict(QUOTE_STATS),
+                pumpStream=dict(pump_feed.status),exitTelemetry=state.get("exit_telemetry",{}),fastTelemetry=state.get("fast_telemetry",{}),quoteDiagnostics=dict(QUOTE_STATS),entryCostStats=state.get("entry_cost_stats",{}),
                 candidate=next((r["name"] for r in rows if r["qualified"]),None),
                 marketScope="Pump.fun and PumpSwap; SOL/USDC bridge allowed",
                 criteria=dict(days=30,closed=300,profitFactor=1.5,maxDrawdown=15),
@@ -446,6 +499,19 @@ async def recovery_probe(state,session,now):
         t["recovery"][key]=dict(status="observed",at=at,value=value,pnl=value-t["cost"])
     else:
         t["recovery"][key]=dict(status="unavailable",at=at)
+
+async def bounded_entry_quote(session,source,dest,amount,venue,deadline):
+    # Try the normal router then Metis, within the shared discovery deadline.
+    for metis in (False,True):
+        remaining=deadline-time.monotonic()
+        if remaining<=0: return None
+        try:
+            result=await asyncio.wait_for(quote(session,source,dest,amount,required_venue=venue,
+                                                metis_only=metis),timeout=remaining)
+        except asyncio.TimeoutError:
+            return None
+        if result is not None: return result
+    return None
 
 async def scan(state,session):
     events=[]
@@ -520,23 +586,25 @@ async def scan(state,session):
                            if pump_venue(p.get("dexId")) and observation_key(p) and price(p)>0}
     for p in pairs:
         if not pump_venue(p.get("dexId")): continue
-        for name,cfg in STRATEGIES.items():
-            if name=="Fast Momentum": continue
-            reason=strategy_rejection(name,p,cfg,observed_at,previous) or "preliminary_pass"
+        for name,b in state["books"].items():
+            if name=="Fast Momentum" or b.get("archived") or not b["enabled"] or b["halted"]: continue
+            cfg=STRATEGIES[name]
+            reason=strategy_rejection(name,p,cfg,observed_at,previous,history) or "preliminary_pass"
             rejected[name][reason]=rejected[name].get(reason,0)+1
     # Bound entry work, prefer candidates with stronger activity scores.
     deadline=time.monotonic()+(5 if union else 15)
     flow_checks=flow_unknown=flow_rejections=0
     checked=set()
-    for p in sorted(pairs,key=lambda p:max((token_score(p,cfg) for cfg in STRATEGIES.values() if not strategy_rejection(next(n for n,v in STRATEGIES.items() if v is cfg),p,cfg,observed_at,previous)),default=-1),reverse=True):
+    active=[(n,STRATEGIES[n]) for n,b in state["books"].items() if n!="Fast Momentum" and b["enabled"] and not b["halted"] and not b.get("archived")]
+    for p in sorted(pairs,key=lambda p:max((token_score(p,cfg) for n,cfg in active if not strategy_rejection(n,p,cfg,observed_at,previous,history)),default=-1),reverse=True):
         if time.monotonic()>deadline or not all_fresh(state,time.time()): break
         mint=(p.get("baseToken") or {}).get("address","")
         if mint in checked: continue
         candidates=[(n,b,STRATEGIES[n]) for n,b in state["books"].items()
-                    if n!="Fast Momentum" and b["enabled"] and not b["halted"] and mint not in b["seen"]
-                    and len(b["positions"])<MAX_POS and b["cash"]>=STRATEGIES[n].order
+                    if n!="Fast Momentum" and b["enabled"] and not b["halted"] and not b.get("archived") and mint not in b["seen"]
+                    and len(b["positions"])<(1 if n in NEW_NAMES else MAX_POS) and b["cash"]>=STRATEGIES[n].order
                     and all(x["value"] is not None and time.time()-x["quoted"]<=180 for x in b["positions"].values())
-                    and not strategy_rejection(n,p,STRATEGIES[n],observed_at,previous)]
+                    and not strategy_rejection(n,p,STRATEGIES[n],observed_at,previous,history)]
         if not candidates: continue
         flags=market_flags.get(observation_key(p),[])
         if flags:
@@ -578,25 +646,36 @@ async def scan(state,session):
                     continue
             except Exception:
                 LOG.info("Creator balance unavailable")
+        quote_cache={}
         for n,b,cfg in candidates:
             if time.monotonic()>deadline or not all_fresh(state,time.time()): break
             venue=pump_venue(p.get("dexId"))
-            qty=await quote(session,USDC,mint,cfg.order-RESERVE,required_venue=venue)
-            if not qty:
-                rejected[n]["buy_quote"]=rejected[n].get("buy_quote",0)+1
-                continue
-            entry_quotes+=1
-            exit_quote=await quote(session,mint,USDC,qty,required_venue=venue)
-            if exit_quote is None:
-                rejected[n]["sell_quote"]=rejected[n].get("sell_quote",0)+1
-                continue
-            exit_quotes+=1
-            if not all_fresh(state,time.time()): break
+            cache_key=(cfg.order,venue)
+            cached=quote_cache.get(cache_key)
+            if cached and time.monotonic()-cached[2]<=3:
+                qty,exit_quote,_=cached
+            else:
+                qty=await bounded_entry_quote(session,USDC,mint,cfg.order-RESERVE,venue,deadline)
+                if not qty:
+                    rejected[n]["buy_quote"]=rejected[n].get("buy_quote",0)+1
+                    continue
+                entry_quotes+=1
+                exit_quote=await bounded_entry_quote(session,mint,USDC,qty,venue,deadline)
+                if exit_quote is None:
+                    rejected[n]["sell_quote"]=rejected[n].get("sell_quote",0)+1
+                    continue
+                exit_quotes+=1
+                quote_cache[cache_key]=(qty,exit_quote,time.monotonic())
+            if time.monotonic()>deadline or not all_fresh(state,time.time()): break
             exit_value=max(0,exit_quote-RESERVE)
+            stats=state.setdefault("entry_cost_stats",{}).setdefault(n,dict(samples=0,accepted=0,drag_sum=0))
+            stats["samples"]+=1
+            stats["drag_sum"]+=cfg.order-exit_value
             if not roundtrip_ok(n,cfg,exit_value):
                 rejected[n]["roundtrip_cost"]=rejected[n].get("roundtrip_cost",0)+1
                 continue
             if enter(b,cfg,mint,p["baseToken"].get("symbol","?"),qty,exit_value,time.time()):
+                stats["accepted"]+=1
                 b["positions"][mint]["venue"]=venue
                 b["positions"][mint]["score"]=token_score(p,cfg)
                 events.append(f"{n} {venue} BUY {p['baseToken'].get('symbol','?')} {cfg.order/1e6:.2f} USDC | score {token_score(p,cfg)} | roundtrip {(exit_value/cfg.order-1):+.2%} | PAPER\nhttps://dexscreener.com/solana/{mint}")
@@ -717,13 +796,15 @@ async def fast_scan(state,session):
         return finish("candidate_error")
 
 def text_report(s):
-    lines=["BeerGuy Strategy Lab | PAPER ONLY | memecoin-v2","Market: Pump.fun + PumpSwap"]
+    lines=["BeerGuy Strategy Lab | PAPER ONLY | "+s["experiment"],"Market: Pump.fun + PumpSwap"]
     for r in s["strategies"]:
-        mode="HALTED" if r["halted"] else "ACTIVE" if r["enabled"] else "PAUSED"
+        mode="HALTED" if r["halted"] else "ARCHIVED" if r.get("archived") else "ACTIVE" if r["enabled"] else "PAUSED"
         valuation="VALUATION UNKNOWN" if r["equity"] is None else f"{r['equity']:.2f} USDC | {r['returnPct']:+.2f}%"
         lines.append(f"{r['name']} [{mode}]: {valuation} | closed {r['closed']} | DD verified {r['verifiedDrawdown']:.2f}% | historical {r['drawdown']:.2f}% | unknown {r['unknown']}")
-        if r.get("policy")=="adaptive-v3":
+        if r.get("policy")=="adaptive-v3" and not r.get("archived"):
             lines.append(f"  Adaptive: {r['graceSec']//60}min grace | stop {r['stop']:.0f}% | emergency {r['emergencyStop']:.0f}% | new trades {r['phaseClosed']} | P/L {r['phaseRealized']:+.2f}")
+    if s["experiment"]=="entry-quality-v4":
+        lines.append("New books: 100 USDC virtual allocation; legacy balances retained separately.")
     lines.append(f"Successful scans: {s['scans']} | Errors: {s['errors']}")
     d=s.get("diagnostics",{})
     if d: lines.append(f"Last scan: {d['mints']} mints | {d['pairs']} pairs | Pump pairs {d.get('pump_pairs','n/a')} | risk pass {d['risk_pass']}/{d['risk_checked']} | entry quotes {d['entry_quotes']} | exit quotes {d['exit_quotes']}")
@@ -735,8 +816,8 @@ def text_report(s):
     et=s.get("exitTelemetry",{})
     if et: lines.append(f"Exit quotes: {et['attempts']} attempts | {et['missing']} missing | max gap {et['max_gap_s']:.1f}s | max latency {et['max_latency_s']:.1f}s")
     ft=s.get("fastTelemetry",{})
-    if ft: lines.append(f"Fast: attempts {ft['attempts']} | entries {ft['entries']} | last decision {ft.get('lastDecisionSec',0):.2f}s | event age {ft.get('lastEventAgeSec',0):.1f}s")
-    if ft:
+    if ft and s["experiment"]!="entry-quality-v4": lines.append(f"Fast: attempts {ft['attempts']} | entries {ft['entries']} | last decision {ft.get('lastDecisionSec',0):.2f}s | event age {ft.get('lastEventAgeSec',0):.1f}s")
+    if ft and s["experiment"]!="entry-quality-v4":
         for label,key in (("Fast outcomes","reasons"),("Fast risk","riskReasons"),("Fast market","marketReasons")):
             counts=ft.get(key,{})
             if counts: lines.append(label+": "+", ".join(f"{k}={v}" for k,v in sorted(counts.items(),key=lambda x:-x[1])[:3]))
@@ -744,6 +825,9 @@ def text_report(s):
     if qd: lines.append("Quote diagnostics (since restart): "+", ".join(f"{k}={v}" for k,v in sorted(qd.items(),key=lambda x:-x[1])[:8]))
     stream=s.get("pumpStream",{})
     lines.append(f"Pump stream: {'CONNECTED' if stream.get('connected') else 'OFFLINE'} | events {stream.get('received',0)}")
+    for name,stats in s.get("entryCostStats",{}).items():
+        if name in NEW_NAMES and stats["samples"]:
+            lines.append(f"{name} cost: {stats['accepted']}/{stats['samples']} accepted | avg modeled drag {stats['drag_sum']/stats['samples']/STRATEGIES[name].order:.2%}")
     lines.append("Qualified candidate: "+(s["candidate"] or "none yet"))
     return "\n".join(lines)
 
@@ -761,9 +845,12 @@ def trade_analysis(state):
         for t in trades:
             reason=t.get("reason","unknown")
             reasons[reason]=reasons.get(reason,0)+1
-        lines.append(f"{name}: {len(trades)} closed | {wins} wins | P/L {pnl/1e6:+.2f} USDC")
+        lines.append(f"{name}{' (archived)' if b.get('archived') else ''}: {len(trades)} closed | {wins} wins | P/L {pnl/1e6:+.2f} USDC")
         lines.append("Exits: "+", ".join(f"{k}={v}" for k,v in reasons.items()))
         lines.append(f"Measured entry drag {initial_drag/1e6:.3f} | subsequent net quote move {later_move/1e6:+.3f} USDC ({len(measured)}/{len(trades)} trades)")
+        if measured:
+            reserve=2*RESERVE*len(measured)
+            lines.append(f"Modeled fixed reserve {reserve/1e6:.3f} | residual drag {(initial_drag-reserve)/1e6:+.3f} USDC (not actual fees)")
         phase=[t for t in trades if t.get("policy")=="adaptive-v3"]
         paired=[t for t in phase if t.get("baseline_exit")]
         if phase:
@@ -830,7 +917,7 @@ def register_lab(app):
                 if name=="/trade_start":
                     state["started"]=state["started"] or time.time()
                     for b in state["books"].values():
-                        b["enabled"]=not b["halted"]
+                        b["enabled"]=not b["halted"] and not b.get("archived")
                         if b["enabled"] and not b.get("started"): b["started"]=time.time()
                     save(state)
                 elif name=="/trade_pause":
@@ -878,6 +965,7 @@ def resume_requested_books(state,now):
 async def start_http(app):
     state=load()
     resume_requested_books(state,time.time())
+    activate_entry_quality(state,time.time())
     save(state)
     async def health(_): return web.json_response({"status":"ok","mode":"paper"})
     async def data(request):
