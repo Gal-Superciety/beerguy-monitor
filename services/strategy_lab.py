@@ -55,18 +55,22 @@ STRATEGIES = {
     "Pullback Recovery": Strategy(5_000_000,.20,-.12,18_000,900,.06,8,3,500,55,600,-.22,-.08,.12),
     "Low Cost Trading": Strategy(5_000_000,.10,-.10,25_000,900,.04,10,3,750,60,600,-.20,-.08,.07),
     "Trend Continuation": Strategy(5_000_000,.15,-.10,25_000,1800,.05,10,3,750,60,900,-.20,-.08,.10),
+    "Consolidation Breakout": Strategy(5_000_000,.15,-.10,30_000,1800,.05,10,3,900,60,900,-.22,-.08,.10),
 }
 TREND_NAME="Trend Continuation"
+BREAKOUT_NAME="Consolidation Breakout"
 
 NEW_NAMES=("Pullback Recovery","Low Cost Trading")
 ARCHIVE_NAMES=("Prudent","Fast Momentum","Balanced","Aggressive")
-V4_NAMES=set(STRATEGIES)-{TREND_NAME}
+V5_NAMES=set(STRATEGIES)-{BREAKOUT_NAME}
+V4_NAMES=V5_NAMES-{TREND_NAME}
 LEGACY_NAMES=V4_NAMES-set(NEW_NAMES)
-LIMIT_ONE=set(NEW_NAMES)|{TREND_NAME}
+LIMIT_ONE=set(NEW_NAMES)|{TREND_NAME,BREAKOUT_NAME}
+ENTRY_SINGLE=LIMIT_ONE|{"Anti-Dump"}
 
 def activate_entry_quality(state,now):
     # One-time upgrade, no capital transfers, no wiping losses.
-    if state["schema"] in (5,6): return
+    if state["schema"] in (5,6,7): return
     if state["schema"]!=4: raise ValueError("Unexpected upgrade source")
     running=any(b["enabled"] and not b["halted"] for b in state["books"].values())
     for name in ARCHIVE_NAMES:
@@ -84,7 +88,7 @@ def activate_entry_quality(state,now):
 
 
 def activate_trend(state,now):
-    if state["schema"]==6: return
+    if state["schema"] in (6,7): return
     if state["schema"]!=5: raise ValueError("Unexpected upgrade source")
     running=any(b["enabled"] and not b["halted"] and not b.get("archived") for b in state["books"].values())
     b=new_book()
@@ -93,6 +97,22 @@ def activate_trend(state,now):
     state["schema"]=6
     state["trend_started"]=now
     LOG.info("Trend v5 activated; independent 50 USDC virtual allocation")
+
+def activate_breakout(state,now):
+    """One-time paper experiment upgrade; retain all historical and open trades."""
+    if state["schema"]==7: return
+    if state["schema"]!=6: raise ValueError("Unexpected upgrade source")
+    running=any(b["enabled"] and not b["halted"] and not b.get("archived") for b in state["books"].values())
+    old=state["books"][TREND_NAME]
+    old.update(archived=True,enabled=False)
+    b=new_book()
+    b.update(enabled=running,started=now if running else 0)
+    state["books"][BREAKOUT_NAME]=b
+    state["schema"]=7
+    state["breakout_started"]=now
+    state["exit_telemetry_v6"]={"attempts":0,"missing":0,"max_gap_s":0,"max_latency_s":0}
+    LOG.info("Consolidation v6 activated; trend entries archived, old positions continue monitoring")
+
 
 def new_book():
     return dict(cash=START,enabled=False,halted=False,positions={},
@@ -132,7 +152,7 @@ def load():
         b["enabled"]=any(x["enabled"] for x in state["books"].values())
         b["started"]=time.time() if b["enabled"] else 0
         state["books"]["Fast Momentum"]=b
-    expected={4:LEGACY_NAMES,5:V4_NAMES,6:set(STRATEGIES)}.get(state.get("schema"))
+    expected={4:LEGACY_NAMES,5:V4_NAMES,6:V5_NAMES,7:set(STRATEGIES)}.get(state.get("schema"))
     if expected is None or set(state.get("books",{}))!=expected:
         raise ValueError("Invalid experiment state")
     return state
@@ -198,7 +218,7 @@ def rejection(p,cfg,now):
 def observation(p,now):
     tx=(p.get("txns") or {}).get("m5") or {}
     buys,sells=num(tx.get("buys")),num(tx.get("sells"))
-    return dict(at=now,price=price(p),liquidity=liq(p),share=buys/max(1,buys+sells))
+    return dict(at=now,price=price(p),liquidity=liq(p),share=buys/max(1,buys+sells),volume=num((p.get("volume") or {}).get("m5")))
 
 def observation_key(p):
     return p.get("pairAddress") or ""
@@ -292,8 +312,44 @@ def trend_confirmation(p,history,now):
         return "trend_momentum"
     return None
 
+def consolidation_history(p,history,now):
+    return sorted((x for x in history.get(observation_key(p),[])
+                   if 0<now-x["at"]<=600 and x["price"]>0 and x["liquidity"]>0
+                   and x.get("volume",0)>0),key=lambda x:x["at"])[-6:]
+
+
+def breakout_confirmation(p,history,now):
+    if pump_venue(p.get("dexId"))!="PumpSwap": return "await_migration"
+    series=consolidation_history(p,history,now)
+    if len(series)<4 or series[-1]["at"]-series[0]["at"]<180 or now-series[-1]["at"]>120:
+        return "await_consolidation"
+    if any(y["at"]-x["at"]>120 for x,y in zip(series,series[1:])): return "consolidation_gap"
+    lo=min(x["price"] for x in series)
+    hi=max(x["price"] for x in series)
+    if not .015<=hi/lo-1<=.06: return "consolidation_range"
+    cur=observation(p,now)
+    if not .01<=cur["price"]/hi-1<=.04: return "breakout_price"
+    if min(x["liquidity"] for x in series+[cur])<max(x["liquidity"] for x in series)*.95:
+        return "breakout_liquidity"
+    volumes=sorted(x["volume"] for x in series)
+    median=(volumes[(len(volumes)-1)//2]+volumes[len(volumes)//2])/2
+    if cur["share"]<.60 or cur["volume"]<1.25*median: return "breakout_flow"
+    if not 1<=num((p.get("priceChange") or {}).get("m5"))<=12: return "breakout_momentum"
+    return None
+
+
+def breakout_stop(p,history,now):
+    # Freeze this experimental stop at entry; never widen an existing position.
+    series=consolidation_history(p,history,now)
+    if len(series)<4: return -.10
+    width=max(x["price"] for x in series)/min(x["price"] for x in series)-1
+    return -min(.14,max(.08,.06+1.5*width))
+
+
 def strategy_rejection(name,p,cfg,now,previous,history=None):
     reason=rejection(p,cfg,now)
+    if not reason and name==BREAKOUT_NAME:
+        return breakout_confirmation(p,history or {},now)
     if not reason and name==TREND_NAME:
         return trend_confirmation(p,history or {},now)
     if not reason and name in NEW_NAMES:
@@ -307,7 +363,7 @@ def strategy_rejection(name,p,cfg,now,previous,history=None):
     return reason
 
 def roundtrip_ok(name,cfg,exit_value):
-    limit={TREND_NAME:.05,"Pullback Recovery":.06,"Low Cost Trading":.05,"Anti-Dump":.04,"Fast Momentum":.04,"Prudent":.08}.get(name,-cfg.stop)
+    limit={BREAKOUT_NAME:.045,TREND_NAME:.05,"Pullback Recovery":.06,"Low Cost Trading":.05,"Anti-Dump":.04,"Fast Momentum":.04,"Prudent":.08}.get(name,-cfg.stop)
     return exit_value/cfg.order-1>-limit
 
 def eligible(p,cfg,now):
@@ -500,20 +556,22 @@ def snapshot(state,now=None):
                          recent=[dict(symbol=t["symbol"],pnl=t["pnl"]/1e6,reason=t["reason"],closed=t["closed"],venue=t.get("venue","legacy"),exitVenue=t.get("exit_venue","legacy"))
                                  for t in b["trades"][-10:]][::-1]))
     rows.sort(key=lambda r:r["returnPct"] if r["returnPct"] is not None else -float("inf"),reverse=True)
-    return dict(mode="paper",experiment={6:"trend-confirmed-v5",5:"entry-quality-v4"}.get(state.get("schema"),"memecoin-v2"),started=state["started"],lastScan=state["last_scan"],
+    return dict(mode="paper",experiment={7:"consolidation-v6",6:"trend-confirmed-v5",5:"entry-quality-v4"}.get(state.get("schema"),"memecoin-v2"),started=state["started"],lastScan=state["last_scan"],
                 scans=state["scans"],errors=state["errors"],strategies=rows,
                 diagnostics=state.get("diagnostics",{}),
-                pumpStream=dict(pump_feed.status),exitTelemetry=state.get("exit_telemetry",{}),fastTelemetry=state.get("fast_telemetry",{}),quoteDiagnostics=dict(QUOTE_STATS),entryCostStats=state.get("entry_cost_stats",{}),
+                pumpStream=dict(pump_feed.status),exitTelemetry=state.get("exit_telemetry",{}),exitTelemetryV6=state.get("exit_telemetry_v6",{}),fastTelemetry=state.get("fast_telemetry",{}),quoteDiagnostics=dict(QUOTE_STATS),entryCostStats=state.get("entry_cost_stats",{}),
                 candidate=next((r["name"] for r in rows if r["qualified"]),None),
                 marketScope="Pump.fun and PumpSwap; SOL/USDC bridge allowed",
                 criteria=dict(days=30,closed=300,profitFactor=1.5,maxDrawdown=15),
                 quoteSource="Jupiter V2 quote-only; 1% slippage threshold + 0.05 USDC reserve per side")
 
-RECOVERY_MINUTES=(5,10,15,30,60)
+RECOVERY_MINUTES=(5,10,15,30,60,120)
 RECOVERY_WINDOW=90
 
 async def recovery_probe(state,session,now):
-    if any(b["positions"] for b in state["books"].values()): return
+    # Recovery observations never take priority over a due or unknown exit.
+    if any(p.get("value") is None or now-p.get("quoted",0)>7
+           for b in state["books"].values() for p in b["positions"].values()): return
     due=[]
     for b in state["books"].values():
         for t in b["trades"]:
@@ -530,7 +588,7 @@ async def recovery_probe(state,session,now):
     if not due: return
     _,t,key=min(due,key=lambda x:x[0])
     try:
-        quoted=await asyncio.wait_for(quote(session,t["mint"],USDC,t["qty"],with_venue=True),timeout=3)
+        quoted=await asyncio.wait_for(recover_exit_quote(session,t["mint"],{"qty":t["qty"]}),timeout=4)
     except asyncio.TimeoutError:
         quoted=None
     at=time.time()
@@ -570,34 +628,52 @@ async def recover_exit_quote(session,mint,position):
             return result
     return None
 
-async def scan(state,session):
+async def monitor_exits(state,session):
     events=[]
     telemetry=state.setdefault("exit_telemetry",{"attempts":0,"missing":0,"max_gap_s":0,"max_latency_s":0})
     # Global oldest-attempt priority; avoid one strategy monopolizing exit quotes.
     pending=sorted([(name,b,mint,p) for name,b in state["books"].items()
                     for mint,p in b["positions"].items()],key=lambda row:row[3].get("last_attempt",0))
+    # Identical virtual holdings share a single executable-size quote within this cycle.
+    # Limit concurrent outward requests; the provider-wide quote slot still applies.
+    cache={}
+    semaphore=asyncio.Semaphore(2)
+    async def fetch(mint,p):
+        async with semaphore:
+            request_at=time.monotonic()
+            if p.get("venue"):
+                result=await recover_exit_quote(session,mint,p)
+            else:
+                value=await quote(session,mint,USDC,p["qty"])
+                result=(value,None) if value is not None else None
+            return result,time.monotonic()-request_at,p.get("exit_metis"),time.time()
+    for _,_,mint,p in pending:
+        key=(mint,p["qty"],bool(p.get("venue")))
+        if key not in cache: cache[key]=asyncio.create_task(fetch(mint,p))
+    try:
+        await asyncio.gather(*cache.values())
+    finally:
+        for task in cache.values():
+            if not task.done(): task.cancel()
+        await asyncio.gather(*cache.values(),return_exceptions=True)
     for name,b,mint,p in pending:
         cfg=STRATEGIES[name]
-        gap=max(0,time.time()-p.get("quoted",0))
         previous_failures=p.get("quote_failures",0)
-        request_at=time.monotonic()
-        # Existing legacy positions can still close; Pump positions must
-        # exit via Pump.fun or PumpSwap (migration may change the venue).
-        if p.get("venue"):
-            # Alternate routing after a missing quote, still validate every Pump leg.
-            quoted=await recover_exit_quote(session,mint,p)
-            out=quoted[0] if quoted else None
-            if quoted: p["exit_venue"]=quoted[1]
-        else:
-            out=await quote(session,mint,USDC,p["qty"])
-        latency=time.monotonic()-request_at
-        telemetry["attempts"]+=1
-        telemetry["missing"]+=int(out is None)
-        telemetry["max_gap_s"]=max(telemetry["max_gap_s"],round(gap,2))
-        telemetry["max_latency_s"]=max(telemetry["max_latency_s"],round(latency,2))
+        quoted,latency,prefer,quote_at=cache[(mint,p["qty"],bool(p.get("venue")))].result()
+        gap=max(0,quote_at-p.get("quoted",0))
+        out=quoted[0] if quoted else None
+        if quoted and quoted[1]:
+            p["exit_venue"]=quoted[1]
+            p["exit_metis"]=bool(prefer)
+        for stats in (telemetry,state.get("exit_telemetry_v6")):
+            if stats is None: continue
+            stats["attempts"]+=1
+            stats["missing"]+=int(out is None)
+            stats["max_gap_s"]=max(stats["max_gap_s"],round(gap,2))
+            stats["max_latency_s"]=max(stats["max_latency_s"],round(latency,2))
         p["max_quote_gap"]=max(p.get("max_quote_gap",0),round(gap,2))
         p["missing_quotes"]=p.get("missing_quotes",0)+int(out is None)
-        t=mark(b,cfg,mint,out,time.time())
+        t=mark(b,cfg,mint,out,quote_at)
         LOG.info("Paper exit quote: %s %s gap=%.1fs available=%s",name,mint,gap,out is not None)
         if out is None and previous_failures==0:
             events.append(f"{name} QUOTE UNAVAILABLE {p['symbol']} | new entries blocked | PAPER")
@@ -605,17 +681,21 @@ async def scan(state,session):
             events.append(f"{name} QUOTE RESTORED {p['symbol']} | prior gap {gap:.0f}s | PAPER")
         if t: events.append(f"{name} SELL {t['symbol']} {t['pnl']/1e6:+.2f} USDC ({t['pnl']/t['cost']:+.2%}) | {t['reason']} | PAPER\nhttps://dexscreener.com/solana/{mint}")
     for b in state["books"].values(): sample(b,time.time())
+    return events
+
+
+async def discover(state,session):
+    events=[]
     union={m:p for b in state["books"].values() for m,p in b["positions"].items()}
-    # Exit-only cycles persist before discovery; no entry work when quotes are stale.
-    if pending: save(state)
     if time.time()-state["last_scan"]<60 or not any(b["enabled"] for b in state["books"].values()):
-        if not union: await recovery_probe(state,session,time.time())
         return events
+    # Bound total discovery/entry I/O so the serialized exit worker cannot be starved.
+    deadline=time.monotonic()+(6 if union else 15)
     # Discovery can maintain market history even when an exit is missing.
     # New purchases still require fresh portfolio valuations.
     entry_allowed=all_fresh(state,time.time()) and not any(time.time()-p.get("quoted",0)>10 for b in state["books"].values() for p in b["positions"].values())
     try:
-        mints,pairs=await asyncio.wait_for(collect(session,{"positions":union}),timeout=4 if union else 10)
+        mints,pairs=await asyncio.wait_for(collect(session,{"positions":union}),timeout=min(4 if union else 10,max(.01,deadline-time.monotonic())))
     except Exception as exc:
         state["errors"]+=1
         LOG.warning("Discovery deferred: %s",type(exc).__name__)
@@ -646,7 +726,6 @@ async def scan(state,session):
             reason=strategy_rejection(name,p,cfg,observed_at,previous,history) or "preliminary_pass"
             rejected[name][reason]=rejected[name].get(reason,0)+1
     # Bound entry work, prefer candidates with stronger activity scores.
-    deadline=time.monotonic()+(5 if union else 15)
     flow_checks=flow_unknown=flow_rejections=0
     checked=set()
     active=[(n,STRATEGIES[n]) for n,b in state["books"].items() if n!="Fast Momentum" and b["enabled"] and not b["halted"] and not b.get("archived")]
@@ -656,7 +735,7 @@ async def scan(state,session):
         if mint in checked: continue
         candidates=[(n,b,STRATEGIES[n]) for n,b in state["books"].items()
                     if n!="Fast Momentum" and b["enabled"] and not b["halted"] and not b.get("archived") and mint not in b["seen"]
-                    and len(b["positions"])<(1 if n in LIMIT_ONE else MAX_POS) and b["cash"]>=STRATEGIES[n].order
+                    and len(b["positions"])<(1 if n in ENTRY_SINGLE else MAX_POS) and b["cash"]>=STRATEGIES[n].order
                     and all(x["value"] is not None and time.time()-x["quoted"]<=180 for x in b["positions"].values())
                     and not strategy_rejection(n,p,STRATEGIES[n],observed_at,previous,history)]
         if not candidates: continue
@@ -667,7 +746,10 @@ async def scan(state,session):
             continue
         if len(checked)>=5: break
         checked.add(mint)
-        ok,reason=await screen(session,mint)
+        try:
+            ok,reason=await asyncio.wait_for(screen(session,mint),timeout=max(.01,deadline-time.monotonic()))
+        except asyncio.TimeoutError:
+            break
         if not ok:
             for n,_,_ in candidates:
                 key="risk:"+reason
@@ -677,7 +759,10 @@ async def scan(state,session):
         risk_pass+=1
         if time.monotonic()>=deadline or not all_fresh(state,time.time()): break
         # Indexed trades are evidence of recent activity, not a complete feed.
-        flow=await trade_flow.inspect(session,p.get("pairAddress"),mint,liq(p))
+        try:
+            flow=await asyncio.wait_for(trade_flow.inspect(session,p.get("pairAddress"),mint,liq(p)),timeout=max(.01,deadline-time.monotonic()))
+        except asyncio.TimeoutError:
+            break
         if flow is None or not flow["count"]:
             flow_unknown+=1
         else:
@@ -691,7 +776,7 @@ async def scan(state,session):
         creator=pump_feed.creators.get(mint)
         if creator and time.monotonic()<deadline and all_fresh(state,time.time()):
             try:
-                balance=await asyncio.wait_for(creator_balance(session,mint,creator),timeout=4)
+                balance=await asyncio.wait_for(creator_balance(session,mint,creator),timeout=min(4,max(.01,deadline-time.monotonic())))
                 old=state.get("creator_observations",{}).get(mint)
                 state.setdefault("creator_observations",{})[mint]={"at":time.time(),"balance":balance}
                 if old and balance<old["balance"]:
@@ -730,6 +815,8 @@ async def scan(state,session):
                 continue
             if enter(b,cfg,mint,p["baseToken"].get("symbol","?"),qty,exit_value,time.time()):
                 stats["accepted"]+=1
+                if n==BREAKOUT_NAME:
+                    b["positions"][mint]["policy"]["stop"]=breakout_stop(p,history,observed_at)
                 b["positions"][mint]["venue"]=venue
                 b["positions"][mint]["score"]=token_score(p,cfg)
                 events.append(f"{n} {venue} BUY {p['baseToken'].get('symbol','?')} {cfg.order/1e6:.2f} USDC | score {token_score(p,cfg)} | roundtrip {(exit_value/cfg.order-1):+.2%} | PAPER\nhttps://dexscreener.com/solana/{mint}")
@@ -739,6 +826,15 @@ async def scan(state,session):
     state["scans"]+=1
     state["diagnostics"]=dict(entry_blocked_by_valuation=not entry_allowed,mints=len(mints),pairs=len(pairs),pump_pairs=pump_pairs,risk_checked=len(checked),risk_pass=risk_pass,entry_quotes=entry_quotes,exit_quotes=exit_quotes,events=len(events),rejected=rejected,market_warnings=sum(len(v) for v in market_flags.values()),creator_observed=len(state.get("creator_observations",{})),flow_checks=flow_checks,flow_unknown=flow_unknown,flow_rejections=flow_rejections)
     LOG.info("Paper scan #%s: %s",state["scans"],state["diagnostics"])
+    return events
+
+
+async def scan(state,session):
+    # Compatibility wrapper for callers/tests; production schedules these separately.
+    events=await monitor_exits(state,session)
+    if any(b["positions"] for b in state["books"].values()) or events: save(state)
+    events.extend(await discover(state,session))
+    if not events: await recovery_probe(state,session,time.time())
     return events
 
 
@@ -857,8 +953,11 @@ def text_report(s):
         lines.append(f"{r['name']} [{mode}]: {valuation} | closed {r['closed']} | DD verified {r['verifiedDrawdown']:.2f}% | historical {r['drawdown']:.2f}% | unknown {r['unknown']}")
         if r.get("policy")=="adaptive-v3" and not r.get("archived"):
             lines.append(f"  Adaptive: {r['graceSec']//60}min grace | stop {r['stop']:.0f}% | emergency {r['emergencyStop']:.0f}% | new trades {r['phaseClosed']} | P/L {r['phaseRealized']:+.2f}")
-    if s["experiment"] in ("entry-quality-v4","trend-confirmed-v5"):
-        lines.append("New books: "+("150" if s["experiment"]=="trend-confirmed-v5" else "100")+" USDC virtual allocation; legacy balances retained separately.")
+    if s["experiment"]=="consolidation-v6":
+        lines.append("Consolidation Breakout: entry-frozen volatility stop -8% to -14%; 15min grace; emergency -22%; target +15%.")
+    if s["experiment"] in ("entry-quality-v4","trend-confirmed-v5","consolidation-v6"):
+        allocation={"entry-quality-v4":100,"trend-confirmed-v5":150,"consolidation-v6":200}[s["experiment"]]
+        lines.append(f"New books: {allocation} USDC virtual allocation; legacy balances retained separately.")
     lines.append(f"Successful scans: {s['scans']} | Errors: {s['errors']}")
     d=s.get("diagnostics",{})
     if d: lines.append(f"Last scan: {d['mints']} mints | {d['pairs']} pairs | Pump pairs {d.get('pump_pairs','n/a')} | risk pass {d['risk_pass']}/{d['risk_checked']} | entry quotes {d['entry_quotes']} | exit quotes {d['exit_quotes']}")
@@ -870,6 +969,10 @@ def text_report(s):
     if d: lines.append(f"Indexed trades: checked {d.get('flow_checks',0)} | unknown {d.get('flow_unknown',0)} | blocked {d.get('flow_rejections',0)}")
     et=s.get("exitTelemetry",{})
     if et: lines.append(f"Exit quotes: {et['attempts']} attempts | {et['missing']} missing | max gap {et['max_gap_s']:.1f}s | max latency {et['max_latency_s']:.1f}s")
+    et6=s.get("exitTelemetryV6",{})
+    if et6:
+        missing=et6["missing"]/max(1,et6["attempts"])
+        lines.append(f"V6 exit quotes: {et6['attempts']} attempts | {missing:.1%} missing | max gap {et6['max_gap_s']:.1f}s")
     ft=s.get("fastTelemetry",{})
     if ft and s["experiment"]=="memecoin-v2": lines.append(f"Fast: attempts {ft['attempts']} | entries {ft['entries']} | last decision {ft.get('lastDecisionSec',0):.2f}s | event age {ft.get('lastEventAgeSec',0):.1f}s")
     if ft and s["experiment"]=="memecoin-v2":
@@ -882,7 +985,7 @@ def text_report(s):
     lines.append(f"Pump stream: {'CONNECTED' if stream.get('connected') else 'OFFLINE'} | events {stream.get('received',0)}")
     for name,stats in s.get("entryCostStats",{}).items():
         if name in LIMIT_ONE and stats["samples"]:
-            lines.append(f"{name} cost: {stats['accepted']}/{stats['samples']} accepted | avg modeled drag {stats['drag_sum']/stats['samples']/STRATEGIES[name].order:.2%}")
+            lines.append(f"{name} cost: {stats['accepted']}/{stats['samples']} accepted | avg candidate modeled drag {stats['drag_sum']/stats['samples']/STRATEGIES[name].order:.2%}")
     lines.append("Qualified candidate: "+(s["candidate"] or "none yet"))
     return "\n".join(lines)
 
@@ -920,18 +1023,19 @@ def trade_analysis(state):
                     lines.append(f"  +{minute}m: {sum(r['pnl']>0 for r in observed)}/{len(observed)} observed profitable | unavailable/missed {sum(r.get('status') in ('unavailable','missed') for r in rows)}")
         for t in trades[-3:]:
             lines.append(f"  {t['symbol']} {t['pnl']/1e6:+.2f} | {t['reason']} | gap {t.get('max_quote_gap','n/a')}s")
-    lines.append("Paired exits compare observed quotes on identical entries; missing future quotes are not wins. Recovery is best effort, never affects balance. Entry drag is not exact on-chain fees.")
+    lines.append("Paired exits compare observed quotes on identical entries; missing future quotes are not wins. Recovery timestamps are after a losing exit (up to 120m), best effort; never affect balance. Entry drag is not exact on-chain fees.")
     return "\n".join(lines)
 
 def register_lab(app):
     lock=asyncio.Lock()
-    async def tick(context):
+    async def run_cycle(context,operation,skip_busy=False):
+        if skip_busy and lock.locked(): return
         async with lock:
             state=load()
             if not any(b["enabled"] or b["positions"] for b in state["books"].values()): return
             try:
                 async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
-                    events=await scan(state,session)
+                    events=await operation(state,session)
                 save(state)
             except Exception:
                 LOG.warning("Strategy cycle failed")
@@ -941,6 +1045,18 @@ def register_lab(app):
                 return
         if events:
             await context.bot.send_message(settings.admin_telegram_id,"\n".join(events)[:3900])
+
+    async def tick(context):
+        await run_cycle(context,monitor_exits)
+
+    async def discovery_tick(context):
+        await run_cycle(context,discover,skip_busy=True)
+
+    async def recovery_tick(context):
+        async def recovery(state,session):
+            await recovery_probe(state,session,time.time())
+            return []
+        await run_cycle(context,recovery,skip_busy=True)
 
     async def fast_tick(context):
         if lock.locked(): return
@@ -984,10 +1100,18 @@ def register_lab(app):
                 if name=="/analysis": msg=trade_analysis(state)
                 if name=="/history":
                     msg="\n".join(f"{n} {t['symbol']} {t['pnl']/1e6:+.2f} USDC {t['reason']}" for n,b in state["books"].items() for t in b["trades"][-10:]) or "No closed trades."
-        await update.effective_message.reply_text(msg[:3900])
+        # Keep all analysis lines available after adding new experiments.
+        while len(msg)>3900:
+            split=msg.rfind("\n",0,3900)
+            if split<=0: split=3900
+            await update.effective_message.reply_text(msg[:split])
+            msg=msg[split:].lstrip("\n")
+        if msg: await update.effective_message.reply_text(msg)
     for name in ("start","help","trade_start","trade_pause","status","strategies","positions","history","diagnostics","analysis"):
         app.add_handler(CommandHandler(name,command))
-    app.job_queue.run_repeating(tick,interval=10,first=5,name="strategy_lab",job_kwargs={"max_instances":1,"coalesce":True})
+    app.job_queue.run_repeating(tick,interval=6,first=2,name="strategy_lab_exits",job_kwargs={"max_instances":1,"coalesce":True})
+    app.job_queue.run_repeating(discovery_tick,interval=12,first=5,name="strategy_lab_discovery",job_kwargs={"max_instances":1,"coalesce":True})
+    app.job_queue.run_repeating(recovery_tick,interval=15,first=9,name="strategy_lab_recovery",job_kwargs={"max_instances":1,"coalesce":True})
     app.job_queue.run_repeating(fast_tick,interval=3,first=7,name="fast_momentum",job_kwargs={"max_instances":1,"coalesce":True})
 
 def resume_requested_books(state,now):
@@ -1022,6 +1146,7 @@ async def start_http(app):
     resume_requested_books(state,time.time())
     activate_entry_quality(state,time.time())
     activate_trend(state,time.time())
+    activate_breakout(state,time.time())
     save(state)
     async def health(_): return web.json_response({"status":"ok","mode":"paper"})
     async def data(request):
@@ -1048,3 +1173,4 @@ async def stop_http(app):
         await asyncio.gather(task,return_exceptions=True)
     runner=app.bot_data.pop("http_runner",None)
     if runner: await runner.cleanup()
+
