@@ -12,7 +12,8 @@ def test_only_trading_commands(monkeypatch):
     app=main.build_application()
     names=set().union(*(h.commands for group in app.handlers.values() for h in group))
     assert names=={"start","help","trade_start","trade_pause","status","strategies","positions","history","diagnostics","analysis"}
-    assert len(app.job_queue.jobs())==2
+    assert {job.name for job in app.job_queue.jobs()}=={
+        "strategy_lab_exits","strategy_lab_discovery","strategy_lab_recovery","fast_momentum"}
 
 def test_independent_books():
     s=lab.fresh()
@@ -43,3 +44,4 @@ def test_status_includes_paused_and_scan_count():
     s=lab.snapshot(lab.fresh(),3)
     assert "[PAUSED]" in lab.text_report(s)
     assert "Successful scans: 0" in lab.text_report(s)
+
