@@ -12,7 +12,7 @@ from telegram.ext import CommandHandler
 from config import DATA_DIR, settings
 from services.paper_trading import collect, authorized, num, liq, price, MINT, get
 from services.paper_risk import screen, rpc_probe, creator_balance
-from services import pump_feed, trade_flow
+from services import pump_feed, trade_flow, lab_notifications
 
 LOG = logging.getLogger(__name__)
 LEGACY_PATH = DATA_DIR / "strategy_lab_v1.json"
@@ -556,7 +556,7 @@ def snapshot(state,now=None):
                          recent=[dict(symbol=t["symbol"],pnl=t["pnl"]/1e6,reason=t["reason"],closed=t["closed"],venue=t.get("venue","legacy"),exitVenue=t.get("exit_venue","legacy"))
                                  for t in b["trades"][-10:]][::-1]))
     rows.sort(key=lambda r:r["returnPct"] if r["returnPct"] is not None else -float("inf"),reverse=True)
-    return dict(mode="paper",experiment={7:"consolidation-v6",6:"trend-confirmed-v5",5:"entry-quality-v4"}.get(state.get("schema"),"memecoin-v2"),started=state["started"],lastScan=state["last_scan"],
+    return dict(mode="paper",release="notification-v7",notificationMode=state.get("notifications",{}).get("mode","daily"),experiment={7:"consolidation-v6",6:"trend-confirmed-v5",5:"entry-quality-v4"}.get(state.get("schema"),"memecoin-v2"),started=state["started"],lastScan=state["last_scan"],
                 scans=state["scans"],errors=state["errors"],strategies=rows,
                 diagnostics=state.get("diagnostics",{}),
                 pumpStream=dict(pump_feed.status),exitTelemetry=state.get("exit_telemetry",{}),exitTelemetryV6=state.get("exit_telemetry_v6",{}),fastTelemetry=state.get("fast_telemetry",{}),quoteDiagnostics=dict(QUOTE_STATS),entryCostStats=state.get("entry_cost_stats",{}),
@@ -987,6 +987,7 @@ def text_report(s):
         if name in LIMIT_ONE and stats["samples"]:
             lines.append(f"{name} cost: {stats['accepted']}/{stats['samples']} accepted | avg candidate modeled drag {stats['drag_sum']/stats['samples']/STRATEGIES[name].order:.2%}")
     lines.append("Qualified candidate: "+(s["candidate"] or "none yet"))
+    lines.append(f"Notifications: {s.get('notificationMode','daily')} | /report /notifications | notification-v7")
     return "\n".join(lines)
 
 def trade_analysis(state):
@@ -1026,6 +1027,10 @@ def trade_analysis(state):
     lines.append("Paired exits compare observed quotes on identical entries; missing future quotes are not wins. Recovery timestamps are after a losing exit (up to 120m), best effort; never affect balance. Entry drag is not exact on-chain fees.")
     return "\n".join(lines)
 
+def log_paper_summary(state,now):
+    LOG.info("Paper summary %s",json.dumps(lab_notifications.operational_summary(snapshot(state,now)),allow_nan=False))
+
+
 def register_lab(app):
     lock=asyncio.Lock()
     async def run_cycle(context,operation,skip_busy=False):
@@ -1037,14 +1042,16 @@ def register_lab(app):
                 async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
                     events=await operation(state,session)
                 save(state)
+                if any(" BUY " in event or " SELL " in event for event in events):
+                    log_paper_summary(state,time.time())
             except Exception:
                 LOG.warning("Strategy cycle failed")
                 state=load()
                 state["errors"]+=1
                 save(state)
                 return
-        if events:
-            await context.bot.send_message(settings.admin_telegram_id,"\n".join(events)[:3900])
+        # Individual buys/sells and transient quote changes stay in history/logs.
+        # Only notification_tick delivers unsolicited messages.
 
     async def tick(context):
         await run_cycle(context,monitor_exits)
@@ -1066,22 +1073,61 @@ def register_lab(app):
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=FAST_BUDGET)) as session:
                 events=await fast_scan(state,session)
             save(state)
-        if events:
-            await context.bot.send_message(settings.admin_telegram_id,"\n".join(events)[:3900])
+            if any(" BUY " in event or " SELL " in event for event in events):
+                log_paper_summary(state,time.time())
+
+    async def notification_tick(context):
+        if lock.locked(): return
+        async with lock:
+            state=load()
+            now=time.time()
+            n=lab_notifications.ensure(state,now)
+            snap=snapshot(state,now)
+            message=lab_notifications.claim_notification(state,snap,now)
+            if now-n.get("last_log_at",0)>=lab_notifications.LOG_INTERVAL:
+                log_paper_summary(state,now)
+                n["last_log_at"]=now
+            # Commit the deduplication marker before delivery. If a timeout
+            # makes delivery ambiguous, never retry and risk a duplicate.
+            save(state)
+        if message:
+            try:
+                await context.bot.send_message(settings.admin_telegram_id,message["text"][:3900])
+                LOG.info("Paper notification delivered: %s",message["kind"])
+            except Exception as exc:
+                LOG.warning("Paper notification delivery failed: %s",type(exc).__name__)
+                async with lock:
+                    state=load()
+                    n=lab_notifications.ensure(state,time.time())
+                    n["delivery_failures"]=n.get("delivery_failures",0)+1
+                    save(state)
 
     async def command(update,context):
         if not authorized(update): return
         name=update.effective_message.text.split()[0].split("@")[0]
         async with lock:
             state=load()
-            if name=="/diagnostics":
+            if name=="/notifications":
+                args=update.effective_message.text.split()[1:]
+                n=lab_notifications.ensure(state,time.time())
+                if args and (len(args)!=1 or args[0].lower() not in lab_notifications.MODES):
+                    msg="Mod necunoscut. Folosește /notifications daily, critical sau off."
+                else:
+                    if args:
+                        n=lab_notifications.select_mode(state,args[0].lower(),time.time())
+                    save(state)
+                    msg=lab_notifications.mode_text(n)
+            elif name=="/report":
+                now=time.time()
+                msg=lab_notifications.digest(state,snapshot(state,now),now)
+            elif name=="/diagnostics":
                 async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
                     result=await quote(session,USDC,"So11111111111111111111111111111111111111112",1_000_000)
                     rpc_result=await rpc_probe(session,next(iter(reversed(pump_feed.events)),None))
                 LOG.info("Jupiter read-only probe: %s","PASS" if result else "FAIL")
                 msg="Jupiter 1 USDC to SOL quote: "+("PASS" if result else "FAIL — check Railway logs")+"\nRPC holder check: "+rpc_result+"\nNo transaction signed or executed.\n"+text_report(snapshot(state))
             elif name in ("/start","/help"):
-                msg="Private strategy lab (paper only)\n/trade_start /trade_pause /status /strategies /positions /history /diagnostics /analysis"
+                msg="Private strategy lab (paper only)\n/trade_start /trade_pause /status /strategies /positions /history /diagnostics /analysis /report /notifications"
             elif name=="/trade_start" and not os.getenv("JUPITER_API_KEY"):
                 msg="Missing JUPITER_API_KEY. No simulation started."
             else:
@@ -1107,12 +1153,13 @@ def register_lab(app):
             await update.effective_message.reply_text(msg[:split])
             msg=msg[split:].lstrip("\n")
         if msg: await update.effective_message.reply_text(msg)
-    for name in ("start","help","trade_start","trade_pause","status","strategies","positions","history","diagnostics","analysis"):
+    for name in ("start","help","trade_start","trade_pause","status","strategies","positions","history","diagnostics","analysis","report","notifications"):
         app.add_handler(CommandHandler(name,command))
     app.job_queue.run_repeating(tick,interval=6,first=2,name="strategy_lab_exits",job_kwargs={"max_instances":1,"coalesce":True})
     app.job_queue.run_repeating(discovery_tick,interval=12,first=5,name="strategy_lab_discovery",job_kwargs={"max_instances":1,"coalesce":True})
     app.job_queue.run_repeating(recovery_tick,interval=15,first=9,name="strategy_lab_recovery",job_kwargs={"max_instances":1,"coalesce":True})
     app.job_queue.run_repeating(fast_tick,interval=3,first=7,name="fast_momentum",job_kwargs={"max_instances":1,"coalesce":True})
+    app.job_queue.run_repeating(notification_tick,interval=60,first=21,name="paper_notifications",job_kwargs={"max_instances":1,"coalesce":True})
 
 def resume_requested_books(state,now):
     """One-time owner-requested paper resume; never bypass current risk limits."""
@@ -1147,6 +1194,11 @@ async def start_http(app):
     activate_entry_quality(state,time.time())
     activate_trend(state,time.time())
     activate_breakout(state,time.time())
+    now=time.time()
+    n=lab_notifications.ensure(state,now)
+    n["runtime_started"]=now
+    log_paper_summary(state,now)
+    n["last_log_at"]=now
     save(state)
     async def health(_): return web.json_response({"status":"ok","mode":"paper"})
     async def data(request):
